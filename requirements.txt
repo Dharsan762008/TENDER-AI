@@ -1,0 +1,11 @@
+pymupdf
+pandas
+numpy
+scikit-learn
+rapidfuzz
+sentence-transformers
+streamlit
+plotly
+reportlab
+pytesseract
+Pillow

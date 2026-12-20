@@ -1,0 +1,34 @@
+﻿# Python
+__pycache__/
+*.py[cod]
+*.pyd
+venv/
+.venv/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Authentication database and backups
+data/authentication/*.db
+data/authentication/*.db-*
+data/authentication/*backup*
+
+# Logs
+*.log
+
+# IDE
+.vscode/
+.idea/
+
+# Operating system
+.DS_Store
+Thumbs.db
+# Protect project datasets and business documents
+data/
+
+# Allow only safe, reviewed sample datasets when needed
+!data/README.md
+# Backup files
+*backup*.py
