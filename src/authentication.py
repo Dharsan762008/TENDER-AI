@@ -23,11 +23,13 @@ AUTH_DIR = BASE_DIR / "data" / "authentication"
 DATABASE_PATH = AUTH_DIR / "users.db"
 
 PBKDF2_ITERATIONS = 600_000
+ADMIN_EMAIL = "dharsansaravanan2008@gmail.com"
 
 
 # ============================================================
 # DATABASE INITIALIZATION
 # ============================================================
+
 
 
 def init_auth_database():
@@ -50,7 +52,6 @@ def init_auth_database():
             )
         """)
 
-                # Login rate-limiting records
         connection.execute("""
             CREATE TABLE IF NOT EXISTS login_attempts (
                 email TEXT PRIMARY KEY,
@@ -68,27 +69,32 @@ def init_auth_database():
         }
 
         new_columns = {
-            "email_verified":
-                "INTEGER NOT NULL DEFAULT 0",
-            "verification_token_hash":
-                "TEXT",
-            "verification_expires_at":
-                "TEXT",
-            "password_reset_token_hash":
-                "TEXT",
-            "password_reset_expires_at":
-                "TEXT",
+            "email_verified": "INTEGER NOT NULL DEFAULT 0",
+            "verification_token_hash": "TEXT",
+            "verification_expires_at": "TEXT",
+            "password_reset_token_hash": "TEXT",
+            "password_reset_expires_at": "TEXT",
+            "role": "TEXT NOT NULL DEFAULT 'user'"
         }
 
         for column, definition in new_columns.items():
 
             if column not in existing_columns:
-
                 connection.execute(
                     f"ALTER TABLE users ADD COLUMN {column} {definition}"
                 )
 
+        # Assign administrator privileges only to the configured account.
+        connection.execute("""
+            UPDATE users
+            SET role = CASE
+                WHEN LOWER(TRIM(email)) = ? THEN 'admin'
+                ELSE 'user'
+            END
+        """, (ADMIN_EMAIL.lower(),))
+
         connection.commit()
+
 
 
 
@@ -729,11 +735,11 @@ def reset_login_attempts(email):
 # USER LOGIN
 # ============================================================
 
+
 def authenticate_user(email, password):
 
     email = email.strip().lower()
 
-    # Check account lockout
     if is_login_locked(email):
         return None
 
@@ -748,7 +754,6 @@ def authenticate_user(email, password):
         """, (email,)).fetchone()
 
     if user is None:
-
         record_failed_login(email)
         return None
 
@@ -757,21 +762,21 @@ def authenticate_user(email, password):
         user["password_hash"],
         user["password_salt"]
     ):
-
         record_failed_login(email)
         return None
 
     if not user["email_verified"]:
         return None
 
-    # Reset failed attempts after successful login
     reset_login_attempts(email)
 
     return {
         "id": user["id"],
         "full_name": user["full_name"],
-        "email": user["email"]
+        "email": user["email"],
+        "role": user["role"]
     }
+
 
 # ============================================================
 # RESEND EMAIL VERIFICATION

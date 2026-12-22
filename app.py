@@ -86,6 +86,8 @@ st.set_page_config(
 if not render_auth_page():
     st.stop()
 
+current_user = st.session_state.get("current_user", {})
+is_admin = current_user.get("role") == "admin"
 
 # ============================================================
 # DATA LOADING
@@ -102,10 +104,19 @@ def load_json(path):
         return None
 
 
-reports = load_json(REPORT_FILE)
-executive = load_json(EXECUTIVE_FILE)
-uploaded_report = load_json(UPLOADED_REPORT_FILE)
+if is_admin:
 
+    # Administrator can access all existing project data.
+    reports = load_json(REPORT_FILE)
+    executive = load_json(EXECUTIVE_FILE)
+    uploaded_report = load_json(UPLOADED_REPORT_FILE)
+
+else:
+
+    # New users must not see existing demo tender information.
+    reports = []
+    executive = {}
+    uploaded_report = {}
 if not isinstance(reports, list):
     reports = []
 
@@ -741,17 +752,22 @@ if st.sidebar.button("Logout", width="stretch"):
 
 st.sidebar.divider()
 
+navigation_pages = [
+    "Dashboard",
+    "Upload & Compare",
+    "Tender Analysis",
+    "Supplier Impact",
+    "AI Intelligence Reports",
+]
+
+if is_admin:
+    navigation_pages.append("Smart Action Planner")
+
+navigation_pages.append("About Project")
+
 page = st.sidebar.radio(
     "NAVIGATION",
-    [
-        "Dashboard",
-        "Upload & Compare",
-        "Tender Analysis",
-        "Supplier Impact",
-        "AI Intelligence Reports",
-        "Smart Action Planner",
-        "About Project"
-    ]
+    navigation_pages
 )
 
 st.sidebar.divider()
@@ -1135,6 +1151,14 @@ elif page == "Supplier Impact":
     st.caption(
         "Evaluate supplier capabilities against tender requirements."
     )
+    
+    if not is_admin:
+        st.info(
+            "Supplier Digital Twin demo data is restricted. "
+            "Upload-based supplier evaluation will be available "
+            "with your own tender workspace."
+        )
+        st.stop()
 
     tender_options = [
         f"TENDER_{number:03d}"
@@ -2654,6 +2678,13 @@ elif page == "Smart Action Planner":
         "Supplier-specific tender actions, priority management "
         "and task tracking."
     )
+    
+    if not is_admin:
+        st.info(
+            "The existing demonstration action records are "
+            "restricted to the administrator."
+        )
+        st.stop()
 
     ACTION_PLAN_FILE = (
         BASE_DIR / "data" / "processed" /
