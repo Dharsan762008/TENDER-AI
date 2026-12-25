@@ -15,6 +15,13 @@ from src.authentication import (
     logout_user
 )
 
+from src.user_workspace import initialize_user_workspace
+
+from src.user_action_planner import (
+    get_user_action_plan,
+    update_user_action_status
+)
+
 from src.supplier_digital_twin import (
     load_supplier_profile,
     load_tender_requirements,
@@ -88,6 +95,21 @@ if not render_auth_page():
 
 current_user = st.session_state.get("current_user", {})
 is_admin = current_user.get("role") == "admin"
+USER_ID = str(current_user["id"])
+
+USER_WORKSPACE = initialize_user_workspace(USER_ID)
+
+USER_UPLOAD_DIR = USER_WORKSPACE["upload_dir"]
+USER_PROCESSED_DIR = USER_WORKSPACE["processed_dir"]
+USER_CLAUSE_DIR = USER_WORKSPACE["clause_dir"]
+USER_ANALYSIS_DIR = USER_WORKSPACE["analysis_dir"]
+
+USER_ORIGINAL_UPLOAD = USER_UPLOAD_DIR / "original_tender.pdf"
+USER_REVISED_UPLOAD = USER_UPLOAD_DIR / "revised_corrigendum.pdf"
+
+USER_UPLOADED_REPORT_FILE = (
+    USER_ANALYSIS_DIR / "uploaded_tender_report.json"
+)
 
 # ============================================================
 # DATA LOADING
@@ -105,18 +127,16 @@ def load_json(path):
 
 
 if is_admin:
-
-    # Administrator can access all existing project data.
     reports = load_json(REPORT_FILE)
     executive = load_json(EXECUTIVE_FILE)
-    uploaded_report = load_json(UPLOADED_REPORT_FILE)
-
 else:
-
-    # New users must not see existing demo tender information.
     reports = []
     executive = {}
-    uploaded_report = {}
+
+uploaded_report = load_json(USER_UPLOADED_REPORT_FILE)
+
+if is_admin and not uploaded_report:
+    uploaded_report = load_json(UPLOADED_REPORT_FILE)
 if not isinstance(reports, list):
     reports = []
 
@@ -456,7 +476,7 @@ def is_valid_pdf(uploaded_file):
     return b"%PDF-" in uploaded_file.getvalue()[:1024]
 
 
-def run_project_script(script_name):
+def run_project_script(script_name, user_id=None):
 
     script_path = BASE_DIR / "src" / script_name
 
@@ -465,7 +485,15 @@ def run_project_script(script_name):
         return False
 
     result = subprocess.run(
-        [sys.executable, str(script_path)],
+        [
+            sys.executable,
+            str(script_path),
+            "--user-id",
+            str(user_id)
+        ] if user_id else [
+            sys.executable,
+            str(script_path)
+        ],
         cwd=str(BASE_DIR),
         capture_output=True,
         text=True,
@@ -762,6 +790,8 @@ navigation_pages = [
 
 if is_admin:
     navigation_pages.append("Smart Action Planner")
+else:
+    navigation_pages.append("My Action Planner")
 
 navigation_pages.append("About Project")
 
@@ -904,21 +934,21 @@ elif page == "Upload & Compare":
             width="stretch"
         ):
 
-            UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+            USER_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
-            ORIGINAL_UPLOAD.write_bytes(original_file.getvalue())
-            REVISED_UPLOAD.write_bytes(revised_file.getvalue())
+            USER_ORIGINAL_UPLOAD.write_bytes(original_file.getvalue())
+            USER_REVISED_UPLOAD.write_bytes(revised_file.getvalue())
 
             st.success("Tender pair saved successfully!")
 
-            st.write("Original:", str(ORIGINAL_UPLOAD))
-            st.write("Revised:", str(REVISED_UPLOAD))
+            st.write("Original:", str(USER_ORIGINAL_UPLOAD))
+            st.write("Revised:", str(USER_REVISED_UPLOAD))
 
     st.divider()
 
     st.subheader("Run Uploaded Tender AI Analysis")
 
-    if ORIGINAL_UPLOAD.exists() and REVISED_UPLOAD.exists():
+    if USER_ORIGINAL_UPLOAD.exists() and USER_REVISED_UPLOAD.exists():
 
         st.success("A saved tender pair is available.")
 
@@ -942,7 +972,7 @@ elif page == "Upload & Compare":
 
                     st.write(f"Running: {script}")
 
-                    if not run_project_script(script):
+                    if not run_project_script(script, user_id=USER_ID):
                         success = False
                         break
 
@@ -1223,9 +1253,9 @@ elif page == "Supplier Impact":
             ).get("company_name", "unknown_supplier")
 
             saved_profile = load_supplier_profile_record(
-                supplier_name
+                supplier_name,
+                user_id=USER_ID
             )
-
             if saved_profile:
                 supplier_profile["evidence"] = saved_profile.get(
                     "evidence",
@@ -1239,7 +1269,8 @@ elif page == "Supplier Impact":
 
                 saved_files = save_uploaded_evidence(
                     uploaded_evidence,
-                    supplier_name
+                    supplier_name,
+                    user_id=USER_ID
                 )
 
                 for evidence_document in saved_files:
@@ -1669,9 +1700,9 @@ elif page == "Supplier Impact":
                 else:
                     saved_renewal_files = save_uploaded_evidence(
                         [renewal_file],
-                        supplier_name
+                        supplier_name,
+                        user_id=USER_ID
                     )
-
                     if saved_renewal_files:
                         replacement_document = saved_renewal_files[0]
 
@@ -1688,7 +1719,10 @@ elif page == "Supplier Impact":
                             replacement_document
                         )
 
-                        save_supplier_profile_record(supplier_profile)
+                        save_supplier_profile_record(
+                            supplier_profile,
+                            user_id=USER_ID
+                        )
 
                         st.session_state[
                             "digital_twin_supplier_profile"
@@ -2079,7 +2113,10 @@ elif page == "Supplier Impact":
                             "digital_twin_supplier_profile"
                         ] = supplier_profile
 
-                        save_supplier_profile_record(supplier_profile)
+                        save_supplier_profile_record(
+                            supplier_profile,
+                            user_id=USER_ID
+                        )
 
                         st.session_state[
                             "digital_twin_evaluation"
@@ -2106,7 +2143,10 @@ elif page == "Supplier Impact":
                             "digital_twin_supplier_profile"
                         ] = supplier_profile
 
-                        save_supplier_profile_record(supplier_profile)
+                        save_supplier_profile_record(
+                            supplier_profile,
+                            user_id=USER_ID
+                        )
 
                         st.session_state[
                             "digital_twin_evaluation"
@@ -3070,6 +3110,105 @@ elif page == "Smart Action Planner":
 # ============================================================
 # PAGE 6 — ABOUT PROJECT
 # ============================================================
+
+elif page == "My Action Planner":
+
+    st.title("My Action Planner")
+
+    st.caption(
+        "Personalized action tasks generated from your uploaded tender."
+    )
+
+    if not USER_UPLOADED_REPORT_FILE.exists():
+
+        st.info(
+            "Upload and analyze an original tender and its corrigendum "
+            "to generate your action plan."
+        )
+
+    else:
+
+        user_report = load_json(USER_UPLOADED_REPORT_FILE)
+
+        if not user_report:
+            st.warning("Uploaded tender report is unavailable.")
+
+        else:
+
+            tasks = get_user_action_plan(USER_ID, user_report)
+
+            if not tasks:
+                st.info("No action tasks were generated.")
+
+            else:
+
+                completed = sum(
+                    1 for task in tasks
+                    if task["task_status"] == "COMPLETED"
+                )
+
+                in_progress = sum(
+                    1 for task in tasks
+                    if task["task_status"] == "IN_PROGRESS"
+                )
+
+                col1, col2, col3 = st.columns(3)
+
+                col1.metric("Total Actions", len(tasks))
+                col2.metric("In Progress", in_progress)
+                col3.metric("Completed", completed)
+
+                st.divider()
+
+                for task in tasks:
+
+                    with st.expander(
+                        f'{task["priority"]} | {task["title"]}'
+                    ):
+
+                        st.write(task["description"])
+
+                        st.write(
+                            "Task ID:", task["task_id"]
+                        )
+
+                        st.write(
+                            "Change Status:",
+                            task.get("change_status", "N/A")
+                        )
+
+                        st.write(
+                            "Evidence Verified:",
+                            task.get("evidence_verified", False)
+                        )
+
+                        current_status = task["task_status"]
+
+                        new_status = st.selectbox(
+                            "Task Status",
+                            ["PENDING", "IN_PROGRESS", "COMPLETED"],
+                            index=[
+                                "PENDING",
+                                "IN_PROGRESS",
+                                "COMPLETED"
+                            ].index(current_status),
+                            key=f'user_task_{task["task_id"]}'
+                        )
+
+                        if new_status != current_status:
+
+                            update_user_action_status(
+                                USER_ID,
+                                task["task_id"],
+                                new_status
+                            )
+
+                            st.rerun()
+
+                st.warning(
+                    "All generated actions are preliminary. "
+                    "Verify official tender documents before decisions."
+                )
 
 elif page == "About Project":
 

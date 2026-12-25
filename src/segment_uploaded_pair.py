@@ -1,16 +1,17 @@
 
 from pathlib import Path
+import argparse
 import re
 import json
 
-# Project directory
+from user_workspace import get_user_workspace
+
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-# Uploaded extracted text files
-INPUT_DIR = BASE_DIR / "data" / "processed" / "uploads"
-
-# Separate output folder
-OUTPUT_DIR = INPUT_DIR / "clauses"
+# Legacy demo paths
+LEGACY_INPUT_DIR = BASE_DIR / "data" / "processed" / "uploads"
+LEGACY_OUTPUT_DIR = LEGACY_INPUT_DIR / "clauses"
 
 
 def detect_category(text):
@@ -22,22 +23,18 @@ def detect_category(text):
             "turnover", "emd", "earnest money",
             "financial", "fee", "crore", "lakh"
         ],
-
         "Eligibility": [
             "experience", "eligible", "qualification",
             "bidder", "certificate"
         ],
-
         "Technical": [
             "technical", "specification", "hardware",
             "software", "performance"
         ],
-
         "Deadline": [
             "deadline", "submission date",
             "pre-bid", "opening date", "closing date"
         ],
-
         "Documentation": [
             "document", "attachment", "upload",
             "declaration", "proof"
@@ -45,7 +42,6 @@ def detect_category(text):
     }
 
     for category, keywords in categories.items():
-
         if any(word in text_lower for word in keywords):
             return category
 
@@ -54,7 +50,6 @@ def detect_category(text):
 
 def segment_text(text):
 
-    # Split text while preserving page numbers
     pages = re.split(r"--- PAGE (\d+) ---", text)
 
     clauses = []
@@ -64,7 +59,6 @@ def segment_text(text):
         page_number = int(pages[index])
         page_text = pages[index + 1]
 
-        # Split into paragraphs
         paragraphs = re.split(r"\n\s*\n", page_text)
 
         for paragraph in paragraphs:
@@ -83,25 +77,22 @@ def segment_text(text):
     return clauses
 
 
-def process_document(input_file, output_file):
+def process_document(input_file, output_file, output_dir):
 
     print(f"\nProcessing: {input_file.name}")
 
     if not input_file.exists():
-
         print("ERROR: Input file not found.")
         return False
 
     try:
 
         text = input_file.read_text(encoding="utf-8")
-
         clauses = segment_text(text)
 
-        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        output_dir.mkdir(parents=True, exist_ok=True)
 
         with open(output_file, "w", encoding="utf-8") as file:
-
             json.dump(
                 clauses,
                 file,
@@ -110,56 +101,72 @@ def process_document(input_file, output_file):
             )
 
         print(f"Paragraphs found: {len(clauses)}")
-        print(f"Pages represented: {len(set(c['page'] for c in clauses))}")
+        print(
+            f"Pages represented: "
+            f"{len(set(c['page'] for c in clauses))}"
+        )
         print(f"Saved: {output_file}")
 
         if not clauses:
-
             print("WARNING: No paragraphs were extracted.")
             return False
 
         return True
 
     except Exception as error:
-
         print(f"ERROR: {error}")
         return False
 
 
-def main():
+def main(user_id=None):
+
+    if user_id:
+        workspace = get_user_workspace(user_id)
+        input_dir = workspace["processed_dir"]
+        output_dir = workspace["clause_dir"]
+    else:
+        input_dir = LEGACY_INPUT_DIR
+        output_dir = LEGACY_OUTPUT_DIR
+
+    original_input = input_dir / "original_tender.txt"
+    revised_input = input_dir / "revised_corrigendum.txt"
+
+    original_output = output_dir / "original_tender_clauses.json"
+    revised_output = output_dir / "revised_corrigendum_clauses.json"
 
     print("=" * 60)
     print("TENDER AI - UPLOADED CLAUSE SEGMENTATION")
     print("=" * 60)
 
-    original_input = INPUT_DIR / "original_tender.txt"
-    revised_input = INPUT_DIR / "revised_corrigendum.txt"
-
-    original_output = OUTPUT_DIR / "original_tender_clauses.json"
-    revised_output = OUTPUT_DIR / "revised_corrigendum_clauses.json"
-
     original_success = process_document(
         original_input,
-        original_output
+        original_output,
+        output_dir
     )
 
     revised_success = process_document(
         revised_input,
-        revised_output
+        revised_output,
+        output_dir
     )
 
     print("\n" + "=" * 60)
 
     if original_success and revised_success:
-
         print("RESULT: BOTH DOCUMENTS SEGMENTED SUCCESSFULLY")
-
     else:
-
         print("RESULT: SEGMENTATION INCOMPLETE")
 
     print("=" * 60)
 
+    return original_success and revised_success
+
 
 if __name__ == "__main__":
-    main()
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--user-id", default=None)
+
+    args = parser.parse_args()
+
+    main(user_id=args.user_id)

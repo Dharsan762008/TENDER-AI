@@ -21,6 +21,8 @@ from advanced_clause_comparator import compare_documents
 from field_value_comparator import classify_record
 from change_direction_analyzer import analyze_direction
 from supplier_impact_analyzer import analyze_supplier_impact
+from user_workspace import get_user_workspace
+import argparse
 
 
 # ============================================================
@@ -108,7 +110,21 @@ def save_csv(filename, records):
 # MAIN AI PIPELINE
 # ============================================================
 
-def main():
+def main(user_id=None):
+
+    global UPLOAD_DIR, CLAUSE_DIR
+    global ORIGINAL_FILE, REVISED_FILE, OUTPUT_DIR
+
+    if user_id:
+        workspace = get_user_workspace(user_id)
+
+        UPLOAD_DIR = workspace["processed_dir"]
+        CLAUSE_DIR = workspace["clause_dir"]
+
+        ORIGINAL_FILE = CLAUSE_DIR / "original_tender_clauses.json"
+        REVISED_FILE = CLAUSE_DIR / "revised_corrigendum_clauses.json"
+
+        OUTPUT_DIR = workspace["analysis_dir"]
 
     print("=" * 70)
     print("TENDER AI - UPLOADED TENDER INTELLIGENCE PIPELINE")
@@ -373,4 +389,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--user-id", default=None)
+
+    args = parser.parse_args()
+
+    main(user_id=args.user_id)
