@@ -1,4 +1,5 @@
 
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import hashlib
@@ -9,6 +10,7 @@ import re
 import textwrap
 from datetime import datetime, timedelta, timezone
 from src.email_service import send_email
+from src import security_audit
 
 import streamlit as st
 
@@ -25,6 +27,98 @@ DATABASE_PATH = AUTH_DIR / "users.db"
 PBKDF2_ITERATIONS = 600_000
 ADMIN_EMAIL = "dharsansaravanan2008@gmail.com"
 
+# Centralized RBAC definitions (deny by default).
+ROLE_ADMIN = "admin"
+ROLE_USER = "user"
+VALID_ROLES = frozenset({ROLE_ADMIN, ROLE_USER})
+
+PERMISSION_MATRIX = {
+    "dashboard": frozenset({ROLE_ADMIN, ROLE_USER}),
+    "upload_compare": frozenset({ROLE_ADMIN, ROLE_USER}),
+    "tender_analysis": frozenset({ROLE_ADMIN, ROLE_USER}),
+    "supplier_impact": frozenset({ROLE_ADMIN, ROLE_USER}),
+    "ai_intelligence_reports": frozenset({ROLE_ADMIN, ROLE_USER}),
+    "supplier_digital_twin": frozenset({ROLE_ADMIN}),
+    "shared_action_planner": frozenset({ROLE_ADMIN}),
+    "my_action_planner": frozenset({ROLE_ADMIN, ROLE_USER}),
+    "user_management": frozenset({ROLE_ADMIN}),
+    "role_management": frozenset({ROLE_ADMIN}),
+    "security_audit": frozenset({ROLE_ADMIN}),
+    "about_project": frozenset({ROLE_ADMIN, ROLE_USER}),
+}
+
+PAGE_PERMISSIONS = {
+    "Dashboard": "dashboard",
+    "Upload & Compare": "upload_compare",
+    "Tender Analysis": "tender_analysis",
+    "Supplier Impact": "supplier_impact",
+    "AI Intelligence Reports": "ai_intelligence_reports",
+    "Predictive & Explainable Intelligence": "supplier_digital_twin",
+    "Smart Action Planner": "shared_action_planner",
+    "My Action Planner": "my_action_planner",
+    "User Management": "user_management",
+    "Security Audit Dashboard": "security_audit",
+    "About Project": "about_project",
+}
+
+SENSITIVE_SESSION_KEYS = (
+    "authenticated",
+    "current_user",
+    "session_token",
+    "session_user_id",
+    "last_activity",
+    "digital_twin_cache_owner",
+    "digital_twin_evaluation",
+    "digital_twin_tender_impact",
+    "digital_twin_supplier_profile",
+    "digital_twin_improvements",
+    "digital_twin_selected_tender",
+    "confirm_replace_tender_pair",
+)
+
+
+def _parse_user_id(user_id):
+    """Strictly parse a positive integer database user ID."""
+    if isinstance(user_id, bool) or user_id is None:
+        return None
+    if isinstance(user_id, int):
+        return user_id if user_id > 0 else None
+    if isinstance(user_id, str):
+        raw = user_id.strip()
+        if raw.isdigit() and raw == user_id:
+            parsed = int(raw)
+            return parsed if parsed > 0 else None
+    return None
+
+
+def _hash_session_token(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _log_event(
+    event_type,
+    action_result,
+    *,
+    actor_user_id=None,
+    target_user_id=None,
+    metadata=None,
+):
+    return security_audit.log_security_event(
+        event_type,
+        action_result,
+        db_path=DATABASE_PATH,
+        actor_user_id=actor_user_id,
+        target_user_id=target_user_id,
+        metadata=metadata,
+    )
+
+
+def _normalize_role(role):
+    if not isinstance(role, str):
+        return None
+    cleaned = role.strip().lower()
+    return cleaned if cleaned in VALID_ROLES else None
+
 
 # ============================================================
 # DATABASE INITIALIZATION
@@ -36,7 +130,7 @@ def init_auth_database():
 
     AUTH_DIR.mkdir(parents=True, exist_ok=True)
 
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
 
         connection.execute("""
             CREATE TABLE IF NOT EXISTS users (
@@ -61,6 +155,25 @@ def init_auth_database():
             )
         """)
 
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS user_sessions (
+                token_hash TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                role_snapshot TEXT NOT NULL,
+                session_version INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                last_activity_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                revoked_at TEXT,
+                revoked_reason TEXT
+            )
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_user_sessions_user_id
+            ON user_sessions (user_id)
+        """)
+
         existing_columns = {
             row[1]
             for row in connection.execute(
@@ -74,8 +187,12 @@ def init_auth_database():
             "verification_expires_at": "TEXT",
             "password_reset_token_hash": "TEXT",
             "password_reset_expires_at": "TEXT",
-            "role": "TEXT NOT NULL DEFAULT 'user'"
+            "role": "TEXT NOT NULL DEFAULT 'user'",
+            "is_active": "INTEGER NOT NULL DEFAULT 1",
+            "session_version": "INTEGER NOT NULL DEFAULT 1",
         }
+
+        role_just_added = "role" not in existing_columns
 
         for column, definition in new_columns.items():
 
@@ -84,16 +201,34 @@ def init_auth_database():
                     f"ALTER TABLE users ADD COLUMN {column} {definition}"
                 )
 
-        # Assign administrator privileges only to the configured account.
+        # Normalize only invalid/missing roles without clobbering intentional admin promotions/demotions.
         connection.execute("""
             UPDATE users
-            SET role = CASE
-                WHEN LOWER(TRIM(email)) = ? THEN 'admin'
-                ELSE 'user'
-            END
-        """, (ADMIN_EMAIL.lower(),))
+            SET role = 'user'
+            WHERE role IS NULL OR LOWER(TRIM(role)) NOT IN ('admin', 'user')
+        """)
+
+        # Bootstrap configured admin account only on initial role creation or if zero active verified admins exist.
+        active_admin_count = connection.execute("""
+            SELECT COUNT(*)
+            FROM users
+            WHERE role = 'admin'
+              AND email_verified = 1
+              AND is_active = 1
+        """).fetchone()[0]
+
+        if role_just_added or active_admin_count == 0:
+            connection.execute("""
+                UPDATE users
+                SET role = 'admin'
+                WHERE LOWER(TRIM(email)) = ?
+                  AND email_verified = 1
+                  AND is_active = 1
+            """, (ADMIN_EMAIL.lower(),))
 
         connection.commit()
+
+    security_audit.init_audit_log(DATABASE_PATH)
 
 
 
@@ -586,6 +721,17 @@ def reset_user_password(token, new_password):
             connection.commit()
 
         reset_login_attempts(user["email"])
+        revoke_all_user_sessions(
+            user["id"],
+            reason="PASSWORD_RESET",
+            actor_user_id=user["id"],
+        )
+        _log_event(
+            "PASSWORD_RESET",
+            "SUCCESS",
+            actor_user_id=user["id"],
+            target_user_id=user["id"],
+        )
 
         return True, "Password reset successfully. You can now log in."
 
@@ -607,7 +753,7 @@ def is_login_locked(email):
 
     now = datetime.now(timezone.utc)
 
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
 
         row = connection.execute("""
             SELECT failed_attempts, first_failed_at, locked_until
@@ -652,7 +798,7 @@ def record_failed_login(email):
     now = datetime.now(timezone.utc)
     now_text = now.isoformat()
 
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
 
         connection.execute("BEGIN IMMEDIATE")
 
@@ -721,7 +867,7 @@ def record_failed_login(email):
 
 def reset_login_attempts(email):
 
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
 
         connection.execute("""
             DELETE FROM login_attempts
@@ -738,12 +884,21 @@ def reset_login_attempts(email):
 
 def authenticate_user(email, password):
 
+    if not isinstance(email, str) or not isinstance(password, str):
+        _log_event("LOGIN_FAILED", "DENIED", metadata={"reason": "invalid_input"})
+        return None
+
     email = email.strip().lower()
 
     if is_login_locked(email):
+        _log_event(
+            "LOGIN_FAILED",
+            "DENIED",
+            metadata={"reason": "account_locked", "email": email},
+        )
         return None
 
-    with sqlite3.connect(DATABASE_PATH) as connection:
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
 
         connection.row_factory = sqlite3.Row
 
@@ -755,6 +910,11 @@ def authenticate_user(email, password):
 
     if user is None:
         record_failed_login(email)
+        _log_event(
+            "LOGIN_FAILED",
+            "FAILED",
+            metadata={"reason": "invalid_credentials", "email": email},
+        )
         return None
 
     if not verify_password(
@@ -763,87 +923,752 @@ def authenticate_user(email, password):
         user["password_salt"]
     ):
         record_failed_login(email)
+        _log_event(
+            "LOGIN_FAILED",
+            "FAILED",
+            target_user_id=user["id"],
+            metadata={"reason": "invalid_credentials"},
+        )
         return None
 
     if not user["email_verified"]:
+        _log_event(
+            "LOGIN_FAILED",
+            "DENIED",
+            target_user_id=user["id"],
+            metadata={"reason": "email_not_verified"},
+        )
         return None
+
+    keys = user.keys()
+    is_active = bool(user["is_active"]) if "is_active" in keys else True
+    if not is_active:
+        _log_event(
+            "LOGIN_FAILED",
+            "DENIED",
+            target_user_id=user["id"],
+            metadata={"reason": "account_deactivated"},
+        )
+        return None
+
+    role = _normalize_role(user["role"])
+    if role is None:
+        _log_event(
+            "LOGIN_FAILED",
+            "DENIED",
+            target_user_id=user["id"],
+            metadata={"reason": "invalid_role"},
+        )
+        return None
+
+    session_version = (
+        int(user["session_version"]) if "session_version" in keys else 1
+    )
 
     reset_login_attempts(email)
-
-    return {
-        "id": user["id"],
-        "full_name": user["full_name"],
-        "email": user["email"],
-        "role": user["role"]
-    }
-
-def get_authenticated_user(user_id):
-
-    if user_id is None:
-        return None
-
-    with sqlite3.connect(DATABASE_PATH) as connection:
-
-        connection.row_factory = sqlite3.Row
-
-        user = connection.execute("""
-            SELECT id, full_name, email, role, email_verified
-            FROM users
-            WHERE id = ?
-        """, (user_id,)).fetchone()
-
-    if user is None or not user["email_verified"]:
-        return None
-
-    email = user["email"].strip().lower()
-
-    role = (
-        "admin"
-        if email == ADMIN_EMAIL.lower()
-        else "user"
+    _log_event(
+        "LOGIN_SUCCESS",
+        "SUCCESS",
+        actor_user_id=user["id"],
+        target_user_id=user["id"],
+        metadata={"role": role},
     )
 
     return {
         "id": user["id"],
         "full_name": user["full_name"],
         "email": user["email"],
-        "role": role
+        "role": role,
+        "is_active": True,
+        "session_version": session_version,
     }
 
-def require_admin(user_id):
-    """Enforce administrator permissions using database identity."""
 
-    if user_id is None:
-        raise PermissionError("Authentication required.")
+def get_authenticated_user(user_id):
+    """Fetch fresh, verified, active user identity and role from SQLite."""
+    parsed_id = _parse_user_id(user_id)
+    if parsed_id is None:
+        return None
 
+    try:
+        with closing(sqlite3.connect(DATABASE_PATH)) as connection:
+            connection.row_factory = sqlite3.Row
+            columns = {
+                row[1]
+                for row in connection.execute("PRAGMA table_info(users)").fetchall()
+            }
+            active_expr = "is_active" if "is_active" in columns else "1 AS is_active"
+            version_expr = (
+                "session_version"
+                if "session_version" in columns
+                else "1 AS session_version"
+            )
+            user = connection.execute(
+                f"""
+                SELECT id, full_name, email, role, email_verified,
+                       {active_expr}, {version_expr}
+                FROM users
+                WHERE id = ?
+                """,
+                (parsed_id,),
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+
+    if user is None or not user["email_verified"] or not user["is_active"]:
+        return None
+
+    role = _normalize_role(user["role"])
+    if role is None:
+        _log_event(
+            "INVALID_ROLE_DETECTED",
+            "DENIED",
+            target_user_id=parsed_id,
+            metadata={"source": "database"},
+        )
+        return None
+
+    return {
+        "id": user["id"],
+        "full_name": user["full_name"],
+        "email": user["email"],
+        "role": role,
+        "is_active": bool(user["is_active"]),
+        "session_version": int(user["session_version"]),
+    }
+
+
+def require_authenticated_user(user_id):
+    """Enforce that user_id resolves to a verified, active database user."""
     user = get_authenticated_user(user_id)
-
     if user is None:
-        raise PermissionError("User account not found.")
-
-    if (
-        user.get("role") != "admin"
-        or user.get("email", "").strip().lower() != ADMIN_EMAIL.lower()
-    ):
-        raise PermissionError(
-            "Administrator privileges required."
+        _log_event(
+            "UNAUTHORIZED_ACCESS",
+            "DENIED",
+            actor_user_id=user_id,
+            metadata={"reason": "authentication_required"},
         )
+        raise PermissionError("Authentication required.")
+    return user
 
-    with sqlite3.connect(DATABASE_PATH) as connection:
 
-        database_role = connection.execute("""
-            SELECT role
-            FROM users
+def has_permission(user_id, permission):
+    """Check whether the DB-verified user holds the requested permission."""
+    if not isinstance(permission, str):
+        return False
+    allowed_roles = PERMISSION_MATRIX.get(permission)
+    if not allowed_roles:
+        return False
+    user = get_authenticated_user(user_id)
+    if user is None:
+        return False
+    return user["role"] in allowed_roles
+
+
+def require_permission(user_id, permission):
+    """Enforce a permission from PERMISSION_MATRIX strictly against DB identity."""
+    user = require_authenticated_user(user_id)
+    allowed_roles = PERMISSION_MATRIX.get(permission)
+    if not allowed_roles or user["role"] not in allowed_roles:
+        _log_event(
+            "PERMISSION_DENIED",
+            "DENIED",
+            actor_user_id=user["id"],
+            metadata={
+                "permission": str(permission),
+                "role": user["role"],
+            },
+        )
+        raise PermissionError(f"Permission denied: {permission}")
+    return user
+
+
+def require_admin(user_id):
+    """Enforce administrator privileges using trusted database identity."""
+    user = require_authenticated_user(user_id)
+    if user["role"] != ROLE_ADMIN:
+        _log_event(
+            "PERMISSION_DENIED",
+            "DENIED",
+            actor_user_id=user["id"],
+            metadata={
+                "permission": "admin_access",
+                "role": user["role"],
+            },
+        )
+        raise PermissionError("Administrator privileges required.")
+    return user
+
+
+def require_resource_ownership(
+    actor_user_id,
+    owner_user_id,
+    *,
+    allow_admin=False,
+    resource="resource",
+):
+    """Enforce server-side resource ownership (with optional explicit admin bypass)."""
+    actor = require_authenticated_user(actor_user_id)
+    owner_id = _parse_user_id(owner_user_id)
+    if owner_id is None:
+        _log_event(
+            "PERMISSION_DENIED",
+            "DENIED",
+            actor_user_id=actor["id"],
+            metadata={"resource": resource, "reason": "invalid_owner"},
+        )
+        raise PermissionError("Invalid resource owner.")
+
+    if actor["id"] == owner_id:
+        return actor
+
+    if allow_admin and actor["role"] == ROLE_ADMIN:
+        return actor
+
+    _log_event(
+        "PERMISSION_DENIED",
+        "DENIED",
+        actor_user_id=actor["id"],
+        target_user_id=owner_id,
+        metadata={"resource": resource, "reason": "ownership_mismatch"},
+    )
+    raise PermissionError(f"Unauthorized access to {resource}.")
+
+
+def get_allowed_navigation_pages(user_id):
+    """Return navigation pages authorized for the DB-verified user."""
+    user = get_authenticated_user(user_id)
+    if user is None:
+        return []
+
+    ordered_pages = [
+        "Dashboard",
+        "Upload & Compare",
+        "Tender Analysis",
+        "Supplier Impact",
+        "AI Intelligence Reports",
+        "Smart Action Planner",
+        "My Action Planner",
+        "User Management",
+        "Security Audit Dashboard",
+        "About Project",
+    ]
+    return [
+        page_name
+        for page_name in ordered_pages
+        if user["role"] in PERMISSION_MATRIX.get(PAGE_PERMISSIONS.get(page_name, ""), frozenset())
+    ]
+
+
+def is_page_allowed(user_id, page_name):
+    """Return True if the DB-verified user may access page_name (deny by default)."""
+    if not isinstance(page_name, str):
+        return False
+    permission = PAGE_PERMISSIONS.get(page_name)
+    if not permission:
+        return False
+    return has_permission(user_id, permission)
+
+
+def require_page_access(user_id, page_name):
+    """Enforce page-level authorization against the database (deny by default)."""
+    permission = PAGE_PERMISSIONS.get(page_name) if isinstance(page_name, str) else None
+    if not permission:
+        user = require_authenticated_user(user_id)
+        _log_event(
+            "PERMISSION_DENIED",
+            "DENIED",
+            actor_user_id=user["id"],
+            metadata={"permission": "unknown_page", "page": str(page_name)[:80]},
+        )
+        raise PermissionError("Access denied: unknown page.")
+    return require_permission(user_id, permission)
+
+
+# ============================================================
+# SERVER-SIDE SESSION MANAGEMENT & REVOCATION
+# ============================================================
+
+def create_user_session(user_id):
+    """Create a revocable server-side session and return its opaque token."""
+    user = require_authenticated_user(user_id)
+    token = secrets.token_urlsafe(32)
+    token_hash = _hash_session_token(token)
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(minutes=SESSION_TIMEOUT_MINUTES)
+
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
+        connection.execute(
+            """
+            INSERT INTO user_sessions (
+                token_hash,
+                user_id,
+                role_snapshot,
+                session_version,
+                created_at,
+                last_activity_at,
+                expires_at,
+                revoked_at,
+                revoked_reason
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL)
+            """,
+            (
+                token_hash,
+                user["id"],
+                user["role"],
+                user["session_version"],
+                now.isoformat(),
+                now.isoformat(),
+                expires_at.isoformat(),
+            ),
+        )
+        connection.commit()
+
+    return token
+
+
+def revoke_session(session_token, *, reason="LOGOUT", actor_user_id=None):
+    """Revoke one server-side session token."""
+    if not isinstance(session_token, str) or not session_token:
+        return False
+
+    token_hash = _hash_session_token(session_token)
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
+        connection.row_factory = sqlite3.Row
+        row = connection.execute(
+            """
+            SELECT user_id, revoked_at
+            FROM user_sessions
+            WHERE token_hash = ?
+            """,
+            (token_hash,),
+        ).fetchone()
+
+        if row is None or row["revoked_at"] is not None:
+            return False
+
+        connection.execute(
+            """
+            UPDATE user_sessions
+            SET revoked_at = ?, revoked_reason = ?
+            WHERE token_hash = ? AND revoked_at IS NULL
+            """,
+            (now_iso, str(reason)[:64], token_hash),
+        )
+        connection.commit()
+
+    _log_event(
+        "SESSION_REVOKED",
+        "INFO",
+        actor_user_id=actor_user_id if actor_user_id is not None else row["user_id"],
+        target_user_id=row["user_id"],
+        metadata={"reason": str(reason)[:64]},
+    )
+    return True
+
+
+def revoke_all_user_sessions(
+    target_user_id,
+    *,
+    reason="ADMIN_REVOCATION",
+    actor_user_id=None,
+):
+    """Increment session_version and revoke all active sessions for one user."""
+    parsed_target = _parse_user_id(target_user_id)
+    if parsed_target is None:
+        return 0
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute(
+            """
+            UPDATE users
+            SET session_version = COALESCE(session_version, 1) + 1
             WHERE id = ?
-              AND email_verified = 1
-        """, (user_id,)).fetchone()
-
-    if database_role is None or database_role[0] != "admin":
-        raise PermissionError(
-            "Administrator privileges required."
+            """,
+            (parsed_target,),
         )
+        cursor = connection.execute(
+            """
+            UPDATE user_sessions
+            SET revoked_at = ?, revoked_reason = ?
+            WHERE user_id = ? AND revoked_at IS NULL
+            """,
+            (now_iso, str(reason)[:64], parsed_target),
+        )
+        revoked_count = cursor.rowcount
+        connection.commit()
+
+    _log_event(
+        "SESSION_REVOKED",
+        "SUCCESS",
+        actor_user_id=actor_user_id,
+        target_user_id=parsed_target,
+        metadata={"reason": str(reason)[:64], "revoked_count": revoked_count},
+    )
+    return revoked_count
+
+
+def validate_user_session(session_token, *, expected_user_id=None):
+    """Validate a server-side session token and refresh live DB identity/role."""
+    if not isinstance(session_token, str) or not session_token:
+        return None
+
+    token_hash = _hash_session_token(session_token)
+    now = datetime.now(timezone.utc)
+
+    try:
+        with closing(sqlite3.connect(DATABASE_PATH)) as connection:
+            connection.row_factory = sqlite3.Row
+            row = connection.execute(
+                """
+                SELECT user_id, role_snapshot, session_version,
+                       last_activity_at, expires_at, revoked_at
+                FROM user_sessions
+                WHERE token_hash = ?
+                """,
+                (token_hash,),
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+
+    if row is None or row["revoked_at"] is not None:
+        return None
+
+    try:
+        last_activity = datetime.fromisoformat(row["last_activity_at"])
+        expires_at = datetime.fromisoformat(row["expires_at"])
+    except (ValueError, TypeError):
+        revoke_session(session_token, reason="INVALID_TIMESTAMP")
+        return None
+
+    if last_activity.tzinfo is None or expires_at.tzinfo is None:
+        revoke_session(session_token, reason="INVALID_TIMESTAMP")
+        return None
+
+    inactive_seconds = (now - last_activity).total_seconds()
+    if inactive_seconds < 0:
+        revoke_session(session_token, reason="INVALID_TIMESTAMP")
+        return None
+
+    if inactive_seconds >= SESSION_TIMEOUT_MINUTES * 60 or expires_at <= now:
+        revoke_session(session_token, reason="SESSION_EXPIRED")
+        _log_event(
+            "SESSION_EXPIRED",
+            "INFO",
+            actor_user_id=row["user_id"],
+            target_user_id=row["user_id"],
+        )
+        return None
+
+    if expected_user_id is not None:
+        parsed_expected = _parse_user_id(expected_user_id)
+        if parsed_expected is None or parsed_expected != row["user_id"]:
+            revoke_session(session_token, reason="ACCOUNT_MISMATCH")
+            return None
+
+    user = get_authenticated_user(row["user_id"])
+    if user is None:
+        revoke_session(session_token, reason="ACCOUNT_INVALID")
+        return None
+
+    if user["session_version"] != int(row["session_version"]):
+        revoke_session(session_token, reason="VERSION_REVOKED")
+        return None
+
+    new_expires = now + timedelta(minutes=SESSION_TIMEOUT_MINUTES)
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
+        connection.execute(
+            """
+            UPDATE user_sessions
+            SET last_activity_at = ?,
+                expires_at = ?,
+                role_snapshot = ?
+            WHERE token_hash = ? AND revoked_at IS NULL
+            """,
+            (now.isoformat(), new_expires.isoformat(), user["role"], token_hash),
+        )
+        connection.commit()
 
     return user
+
+
+# ============================================================
+# ADMINISTRATOR USER MANAGEMENT & AUDIT ACCESS
+# ============================================================
+
+def _count_active_verified_admins(connection):
+    return connection.execute(
+        """
+        SELECT COUNT(*)
+        FROM users
+        WHERE role = 'admin'
+          AND email_verified = 1
+          AND is_active = 1
+        """
+    ).fetchone()[0]
+
+
+def list_users_for_admin(actor_user_id):
+    """Return sanitized user accounts (no hashes or tokens) for admins only."""
+    actor = require_permission(actor_user_id, "user_management")
+
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
+        connection.row_factory = sqlite3.Row
+        rows = connection.execute(
+            """
+            SELECT u.id, u.full_name, u.email, u.role,
+                   u.email_verified, u.is_active, u.created_at,
+                   u.session_version,
+                   (
+                       SELECT COUNT(*)
+                       FROM user_sessions s
+                       WHERE s.user_id = u.id
+                         AND s.revoked_at IS NULL
+                   ) AS active_sessions
+            FROM users u
+            ORDER BY u.id ASC
+            """
+        ).fetchall()
+
+    _log_event(
+        "ADMIN_LIST_USERS",
+        "SUCCESS",
+        actor_user_id=actor["id"],
+        metadata={"user_count": len(rows)},
+    )
+
+    return [
+        {
+            "id": row["id"],
+            "full_name": row["full_name"],
+            "email": row["email"],
+            "role": row["role"],
+            "email_verified": bool(row["email_verified"]),
+            "is_active": bool(row["is_active"]),
+            "created_at": row["created_at"],
+            "active_sessions": int(row["active_sessions"]),
+        }
+        for row in rows
+    ]
+
+
+def set_user_role(actor_user_id, target_user_id, new_role):
+    """Change a user's role safely with self-lockout and last-admin protection."""
+    actor = require_permission(actor_user_id, "role_management")
+    parsed_target = _parse_user_id(target_user_id)
+    normalized_role = _normalize_role(new_role)
+
+    if parsed_target is None:
+        raise ValueError("Invalid target user ID.")
+
+    if normalized_role is None:
+        raise ValueError("Invalid role.")
+
+    if actor["id"] == parsed_target and normalized_role != ROLE_ADMIN:
+        _log_event(
+            "ROLE_CHANGE_BLOCKED",
+            "DENIED",
+            actor_user_id=actor["id"],
+            target_user_id=parsed_target,
+            metadata={"reason": "self_demotion_blocked"},
+        )
+        raise ValueError("Administrators cannot remove their own admin role.")
+
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute("BEGIN IMMEDIATE")
+
+        target = connection.execute(
+            """
+            SELECT id, role, email_verified, is_active
+            FROM users
+            WHERE id = ?
+            """,
+            (parsed_target,),
+        ).fetchone()
+
+        if target is None:
+            raise ValueError("Target user not found.")
+
+        old_role = _normalize_role(target["role"]) or "invalid"
+
+        if (
+            old_role == ROLE_ADMIN
+            and normalized_role != ROLE_ADMIN
+            and target["email_verified"]
+            and target["is_active"]
+            and _count_active_verified_admins(connection) <= 1
+        ):
+            _log_event(
+                "ROLE_CHANGE_BLOCKED",
+                "DENIED",
+                actor_user_id=actor["id"],
+                target_user_id=parsed_target,
+                metadata={"reason": "last_admin_protected"},
+            )
+            raise ValueError("Cannot demote the last active administrator.")
+
+        connection.execute(
+            """
+            UPDATE users
+            SET role = ?,
+                session_version = COALESCE(session_version, 1) + 1
+            WHERE id = ?
+            """,
+            (normalized_role, parsed_target),
+        )
+        now_iso = datetime.now(timezone.utc).isoformat()
+        connection.execute(
+            """
+            UPDATE user_sessions
+            SET revoked_at = ?, revoked_reason = 'ROLE_CHANGED'
+            WHERE user_id = ? AND revoked_at IS NULL
+            """,
+            (now_iso, parsed_target),
+        )
+        connection.commit()
+
+    _log_event(
+        "ROLE_CHANGED",
+        "SUCCESS",
+        actor_user_id=actor["id"],
+        target_user_id=parsed_target,
+        metadata={"old_role": old_role, "new_role": normalized_role},
+    )
+
+    return {
+        "id": parsed_target,
+        "old_role": old_role,
+        "new_role": normalized_role,
+    }
+
+
+def set_user_active_status(actor_user_id, target_user_id, is_active):
+    """Activate or deactivate an account with self-lockout and last-admin protection."""
+    actor = require_permission(actor_user_id, "user_management")
+    parsed_target = _parse_user_id(target_user_id)
+    if parsed_target is None:
+        raise ValueError("Invalid target user ID.")
+
+    new_active = bool(is_active)
+
+    if actor["id"] == parsed_target and not new_active:
+        _log_event(
+            "ACCOUNT_STATUS_BLOCKED",
+            "DENIED",
+            actor_user_id=actor["id"],
+            target_user_id=parsed_target,
+            metadata={"reason": "self_deactivation_blocked"},
+        )
+        raise ValueError("Administrators cannot deactivate their own account.")
+
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute("BEGIN IMMEDIATE")
+
+        target = connection.execute(
+            """
+            SELECT id, role, email_verified, is_active
+            FROM users
+            WHERE id = ?
+            """,
+            (parsed_target,),
+        ).fetchone()
+
+        if target is None:
+            raise ValueError("Target user not found.")
+
+        if (
+            not new_active
+            and target["role"] == ROLE_ADMIN
+            and target["email_verified"]
+            and target["is_active"]
+            and _count_active_verified_admins(connection) <= 1
+        ):
+            _log_event(
+                "ACCOUNT_STATUS_BLOCKED",
+                "DENIED",
+                actor_user_id=actor["id"],
+                target_user_id=parsed_target,
+                metadata={"reason": "last_admin_protected"},
+            )
+            raise ValueError("Cannot deactivate the last active administrator.")
+
+        if new_active:
+            connection.execute(
+                "UPDATE users SET is_active = 1 WHERE id = ?",
+                (parsed_target,),
+            )
+        else:
+            connection.execute(
+                """
+                UPDATE users
+                SET is_active = 0,
+                    session_version = COALESCE(session_version, 1) + 1
+                WHERE id = ?
+                """,
+                (parsed_target,),
+            )
+            now_iso = datetime.now(timezone.utc).isoformat()
+            connection.execute(
+                """
+                UPDATE user_sessions
+                SET revoked_at = ?, revoked_reason = 'ACCOUNT_DEACTIVATED'
+                WHERE user_id = ? AND revoked_at IS NULL
+                """,
+                (now_iso, parsed_target),
+            )
+        connection.commit()
+
+    _log_event(
+        "ACCOUNT_ACTIVATED" if new_active else "ACCOUNT_DEACTIVATED",
+        "SUCCESS",
+        actor_user_id=actor["id"],
+        target_user_id=parsed_target,
+        metadata={"is_active": new_active},
+    )
+    return {"id": parsed_target, "is_active": new_active}
+
+
+def admin_revoke_user_sessions(actor_user_id, target_user_id):
+    """Revoke all active sessions for a target user (admin-only)."""
+    actor = require_permission(actor_user_id, "user_management")
+    parsed_target = _parse_user_id(target_user_id)
+    if parsed_target is None:
+        raise ValueError("Invalid target user ID.")
+    return revoke_all_user_sessions(
+        parsed_target,
+        reason="ADMIN_REVOCATION",
+        actor_user_id=actor["id"],
+    )
+
+
+def get_security_audit_logs(
+    actor_user_id,
+    *,
+    limit=200,
+    event_type=None,
+    action_result=None,
+):
+    """Read security audit events (strictly restricted to administrators)."""
+    require_permission(actor_user_id, "security_audit")
+    return security_audit.fetch_audit_events(
+        DATABASE_PATH,
+        limit=limit,
+        event_type=event_type,
+        action_result=action_result,
+    )
+
+
+def check_security_audit_integrity(actor_user_id):
+    """Verify hash-chain integrity of audit logs (strictly admin-only)."""
+    require_permission(actor_user_id, "security_audit")
+    return security_audit.verify_audit_log_integrity(DATABASE_PATH)
 
 # ============================================================
 # RESEND EMAIL VERIFICATION
@@ -964,56 +1789,60 @@ def check_session_timeout():
         return
 
     now = datetime.now(timezone.utc)
-
     current_user = st.session_state.get("current_user")
-
     last_activity = st.session_state.get("last_activity")
+    session_token = st.session_state.get("session_token")
+    session_user_id = st.session_state.get("session_user_id")
 
-    def invalidate_session(expired=False):
-
-        for key in (
-            "authenticated",
-            "current_user",
-            "last_activity"
-        ):
+    def invalidate_session(expired=False, reason="INVALID"):
+        if session_token:
+            revoke_session(
+                session_token,
+                reason=reason,
+                actor_user_id=session_user_id,
+            )
+        for key in SENSITIVE_SESSION_KEYS:
             st.session_state.pop(key, None)
-
         if expired:
             st.session_state["session_expired"] = True
 
     if not isinstance(current_user, dict):
-        invalidate_session()
+        invalidate_session(reason="INVALID_SESSION_USER")
         return
 
-    if not isinstance(last_activity, datetime):
-        invalidate_session()
+    if not isinstance(last_activity, datetime) or last_activity.tzinfo is None:
+        invalidate_session(reason="INVALID_TIMESTAMP")
         return
 
-    if last_activity.tzinfo is None:
-        invalidate_session()
-        return
-
-    inactive_duration = (
-        now - last_activity
-    ).total_seconds()
-
+    inactive_duration = (now - last_activity).total_seconds()
     if inactive_duration < 0:
-        invalidate_session()
+        invalidate_session(reason="INVALID_TIMESTAMP")
         return
 
     if inactive_duration >= SESSION_TIMEOUT_MINUTES * 60:
-        invalidate_session(expired=True)
+        invalidate_session(expired=True, reason="SESSION_EXPIRED")
         return
 
-    verified_user = get_authenticated_user(
-        current_user.get("id")
-    )
+    expected_id = session_user_id if session_user_id is not None else current_user.get("id")
+    if _parse_user_id(current_user.get("id")) != _parse_user_id(expected_id):
+        invalidate_session(reason="ACCOUNT_MISMATCH")
+        return
+
+    if session_token:
+        verified_user = validate_user_session(
+            session_token,
+            expected_user_id=expected_id,
+        )
+    else:
+        invalidate_session(reason="MISSING_SESSION_TOKEN")
+        return
 
     if verified_user is None:
-        invalidate_session()
+        invalidate_session(reason="SESSION_INVALID")
         return
 
     st.session_state["current_user"] = verified_user
+    st.session_state["session_user_id"] = verified_user["id"]
     st.session_state["last_activity"] = now
 
 
@@ -1023,6 +1852,20 @@ def check_session_timeout():
 
 
 def logout_user():
+
+    session_token = st.session_state.get("session_token")
+    current_user = st.session_state.get("current_user")
+    actor_id = current_user.get("id") if isinstance(current_user, dict) else None
+
+    if session_token:
+        revoke_session(session_token, reason="LOGOUT", actor_user_id=actor_id)
+
+    _log_event(
+        "LOGOUT",
+        "SUCCESS",
+        actor_user_id=actor_id,
+        target_user_id=actor_id,
+    )
 
     st.session_state.clear()
 
@@ -1809,11 +2652,17 @@ def render_auth_page():
                         )
 
                         if user:
+                            session_token = create_user_session(user["id"])
+
                             st.session_state.clear()
 
                             st.session_state["authenticated"] = True
 
                             st.session_state["current_user"] = user
+
+                            st.session_state["session_user_id"] = user["id"]
+
+                            st.session_state["session_token"] = session_token
 
                             st.session_state["last_activity"] = (
                                 datetime.now(timezone.utc)

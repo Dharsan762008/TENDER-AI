@@ -154,11 +154,28 @@ def _get_action_files(user_id: Any) -> tuple[Path, Path, Path]:
     return action_dir, plan_file, tracking_file
 
 
+def _enforce_ownership(user_id: Any, actor_user_id: Any, resource: str) -> None:
+    """Enforce backend ownership when an explicit actor_user_id is supplied."""
+    if actor_user_id is None:
+        return
+    from src.authentication import require_resource_ownership
+
+    require_resource_ownership(
+        actor_user_id,
+        user_id,
+        allow_admin=False,
+        resource=resource,
+    )
+
+
 def get_user_action_plan(
     user_id: Any,
     report: dict[str, Any],
+    *,
+    actor_user_id: Any = None,
 ) -> list[dict[str, Any]]:
     """Build and persist a user-isolated action plan without redundant writes."""
+    _enforce_ownership(user_id, actor_user_id, "action_plan")
     if not isinstance(report, dict):
         raise ValueError("Report must be a dictionary.")
 
@@ -193,8 +210,11 @@ def update_user_action_status(
     user_id: Any,
     task_id: str,
     status: str,
+    *,
+    actor_user_id: Any = None,
 ) -> bool:
     """Update a task status strictly for the owning user with atomic locking."""
+    _enforce_ownership(user_id, actor_user_id, "action_plan")
     if not isinstance(task_id, str) or not task_id.strip():
         raise ValueError("Invalid task ID.")
 

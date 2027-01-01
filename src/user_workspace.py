@@ -510,9 +510,14 @@ def verify_registered_user(
     try:
         with closing(sqlite3.connect(database)) as connection:
             connection.row_factory = sqlite3.Row
+            columns = {
+                col[1]
+                for col in connection.execute("PRAGMA table_info(users)").fetchall()
+            }
+            select_active = ", is_active" if "is_active" in columns else ""
             row = connection.execute(
-                """
-                SELECT id, full_name, email, role, email_verified
+                f"""
+                SELECT id, full_name, email, role, email_verified{select_active}
                 FROM users
                 WHERE id = ?
                 """,
@@ -524,11 +529,18 @@ def verify_registered_user(
     if row is None or not row["email_verified"]:
         raise PermissionError("Authenticated verified user required.")
 
+    if "is_active" in row.keys() and not row["is_active"]:
+        raise PermissionError("User account is deactivated.")
+
+    role = str(row["role"] or "").strip().lower()
+    if role not in {"admin", "user"}:
+        raise PermissionError("Invalid user role.")
+
     return {
         "id": str(row["id"]),
         "full_name": row["full_name"],
         "email": row["email"],
-        "role": row["role"],
+        "role": role,
     }
 
 

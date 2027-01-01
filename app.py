@@ -13,7 +13,20 @@ import streamlit as st
 from src.authentication import (
     render_auth_page,
     logout_user,
-    require_admin
+    require_authenticated_user,
+    require_admin,
+    has_permission,
+    require_permission,
+    get_allowed_navigation_pages,
+    require_page_access,
+    list_users_for_admin,
+    set_user_role,
+    set_user_active_status,
+    admin_revoke_user_sessions,
+    get_security_audit_logs,
+    check_security_audit_integrity,
+    ROLE_ADMIN,
+    ROLE_USER,
 )
 
 from src.user_workspace import (
@@ -104,9 +117,39 @@ st.set_page_config(
 if not render_auth_page():
     st.stop()
 
-current_user = st.session_state.get("current_user", {})
-is_admin = current_user.get("role") == "admin"
-USER_ID = str(current_user["id"])
+session_candidate = st.session_state.get("current_user", {})
+raw_session_user_id = (
+    st.session_state.get("session_user_id")
+    if st.session_state.get("session_user_id") is not None
+    else (session_candidate.get("id") if isinstance(session_candidate, dict) else None)
+)
+
+try:
+    verified_user = require_authenticated_user(raw_session_user_id)
+except PermissionError:
+    logout_user()
+    st.stop()
+
+# Always overwrite session identity/role with fresh trusted database values.
+st.session_state["current_user"] = verified_user
+st.session_state["session_user_id"] = verified_user["id"]
+
+USER_ID = str(verified_user["id"])
+is_admin = has_permission(USER_ID, "shared_action_planner") and verified_user["role"] == ROLE_ADMIN
+
+# Clear sensitive cached state whenever authenticated identity changes.
+if st.session_state.get("active_verified_user_id") != USER_ID:
+    for cache_key in (
+        "digital_twin_cache_owner",
+        "digital_twin_evaluation",
+        "digital_twin_tender_impact",
+        "digital_twin_supplier_profile",
+        "digital_twin_improvements",
+        "digital_twin_selected_tender",
+        "confirm_replace_tender_pair",
+    ):
+        st.session_state.pop(cache_key, None)
+    st.session_state["active_verified_user_id"] = USER_ID
 
 USER_WORKSPACE = initialize_user_workspace(USER_ID)
 
@@ -837,7 +880,7 @@ st.sidebar.caption(
     "Intelligent Tender Change & Bid Impact Platform"
 )
 
-current_user = st.session_state.get("current_user", {})
+current_user = verified_user
 
 st.sidebar.caption(
     f"Signed in as: {current_user.get('full_name', 'User')}"
@@ -848,25 +891,22 @@ if st.sidebar.button("Logout", width="stretch"):
 
 st.sidebar.divider()
 
-navigation_pages = [
-    "Dashboard",
-    "Upload & Compare",
-    "Tender Analysis",
-    "Supplier Impact",
-    "AI Intelligence Reports",
-]
+navigation_pages = get_allowed_navigation_pages(USER_ID)
 
-if is_admin:
-    navigation_pages.append("Smart Action Planner")
-else:
-    navigation_pages.append("My Action Planner")
-
-navigation_pages.append("About Project")
+if not navigation_pages:
+    st.error("No authorized pages are available for your account.")
+    st.stop()
 
 page = st.sidebar.radio(
     "NAVIGATION",
     navigation_pages
 )
+
+try:
+    require_page_access(USER_ID, page)
+except PermissionError as auth_error:
+    st.error(f"Access denied: {auth_error}")
+    st.stop()
 
 st.sidebar.divider()
 
@@ -1301,7 +1341,7 @@ elif page == "Supplier Impact":
         "Evaluate supplier capabilities against tender requirements."
     )
 
-    if not is_admin:
+    if not has_permission(USER_ID, "supplier_digital_twin"):
         st.info(
             "Supplier Digital Twin demo data is restricted. "
             "Upload-based supplier evaluation will be available "
@@ -1309,7 +1349,7 @@ elif page == "Supplier Impact":
         )
         st.stop()
 
-    require_admin(USER_ID)
+    require_permission(USER_ID, "supplier_digital_twin")
 
     tender_options = [
         f"TENDER_{number:03d}"
@@ -2577,6 +2617,12 @@ elif page == "AI Intelligence Reports":
 
 elif page == "Predictive & Explainable Intelligence":
 
+    try:
+        require_permission(USER_ID, "supplier_digital_twin")
+    except PermissionError as auth_error:
+        st.error(f"Access denied: {auth_error}")
+        st.stop()
+
     st.title("Predictive & Explainable Intelligence")
 
     st.caption(
@@ -2891,13 +2937,13 @@ elif page == "Smart Action Planner":
         "and task tracking."
     )
 
-    if not is_admin:
+    if not has_permission(USER_ID, "shared_action_planner"):
         st.info(
             "The existing demonstration action records are "
             "restricted to the administrator."
         )
         st.stop()
-    require_admin(USER_ID)
+    require_permission(USER_ID, "shared_action_planner")
 
     ACTION_PLAN_FILE = (
         BASE_DIR / "data" / "processed" /
@@ -3296,7 +3342,7 @@ elif page == "My Action Planner":
 
         else:
 
-            tasks = get_user_action_plan(USER_ID, user_report)
+            tasks = get_user_action_plan(USER_ID, user_report, actor_user_id=USER_ID)
 
             if not tasks:
                 st.info("No action tasks were generated.")
@@ -3361,7 +3407,8 @@ elif page == "My Action Planner":
                             update_user_action_status(
                                 USER_ID,
                                 task["task_id"],
-                                new_status
+                                new_status,
+                                actor_user_id=USER_ID,
                             )
 
                             st.rerun()
@@ -3370,6 +3417,227 @@ elif page == "My Action Planner":
                     "All generated actions are preliminary. "
                     "Verify official tender documents before decisions."
                 )
+
+elif page == "User Management":
+
+    try:
+        require_permission(USER_ID, "user_management")
+    except PermissionError as auth_error:
+        st.error(f"Access denied: {auth_error}")
+        st.stop()
+
+    st.title("User Management")
+    st.caption(
+        "Administrator control panel for account status, role assignments, "
+        "and active session revocation."
+    )
+
+    try:
+        registered_users = list_users_for_admin(USER_ID)
+    except PermissionError as auth_error:
+        st.error(f"Access denied: {auth_error}")
+        st.stop()
+
+    total_users = len(registered_users)
+    active_users = sum(1 for u in registered_users if u["is_active"])
+    verified_users = sum(1 for u in registered_users if u["email_verified"])
+    admin_users = sum(1 for u in registered_users if u["role"] == ROLE_ADMIN)
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Registered Users", total_users)
+    m2.metric("Active Accounts", active_users)
+    m3.metric("Verified Emails", verified_users)
+    m4.metric("Administrators", admin_users)
+
+    st.divider()
+    st.subheader("Registered Accounts")
+
+    if registered_users:
+        safe_rows = [
+            {
+                "ID": u["id"],
+                "Full Name": u["full_name"],
+                "Email": u["email"],
+                "Role": u["role"],
+                "Verified": "Yes" if u["email_verified"] else "No",
+                "Status": "Active" if u["is_active"] else "Deactivated",
+                "Active Sessions": u["active_sessions"],
+                "Created (UTC)": u["created_at"],
+            }
+            for u in registered_users
+        ]
+        st.dataframe(
+            pd.DataFrame(safe_rows),
+            width="stretch",
+            hide_index=True,
+        )
+
+        st.divider()
+        st.subheader("Manage Account")
+
+        user_options = {
+            f"#{u['id']} — {u['full_name']} ({u['email']}) [{u['role']}]": u
+            for u in registered_users
+        }
+        selected_label = st.selectbox(
+            "Select User Account",
+            list(user_options.keys()),
+            key="admin_selected_user",
+        )
+        target_user = user_options[selected_label]
+
+        c1, c2, c3 = st.columns(3)
+
+        with c1:
+            st.markdown("**Role Management**")
+            new_role = st.selectbox(
+                "Assign Role",
+                [ROLE_USER, ROLE_ADMIN],
+                index=0 if target_user["role"] == ROLE_USER else 1,
+                key=f"admin_role_{target_user['id']}",
+            )
+            if st.button("Update Role", key=f"admin_btn_role_{target_user['id']}", width="stretch"):
+                try:
+                    result = set_user_role(USER_ID, target_user["id"], new_role)
+                    st.success(
+                        f"Role updated from '{result['old_role']}' to '{result['new_role']}'. "
+                        "Active sessions for this user have been revoked."
+                    )
+                    st.rerun()
+                except (PermissionError, ValueError) as err:
+                    st.error(str(err))
+
+        with c2:
+            st.markdown("**Account Status**")
+            target_status_label = "Deactivate Account" if target_user["is_active"] else "Activate Account"
+            new_active = not target_user["is_active"]
+            if st.button(target_status_label, key=f"admin_btn_status_{target_user['id']}", width="stretch"):
+                try:
+                    set_user_active_status(USER_ID, target_user["id"], new_active)
+                    st.success(
+                        f"Account #{target_user['id']} is now "
+                        f"{'Active' if new_active else 'Deactivated'}."
+                    )
+                    st.rerun()
+                except (PermissionError, ValueError) as err:
+                    st.error(str(err))
+
+        with c3:
+            st.markdown("**Session Control**")
+            st.caption(f"Active sessions: {target_user['active_sessions']}")
+            if st.button("Revoke All Sessions", key=f"admin_btn_revoke_{target_user['id']}", width="stretch"):
+                try:
+                    revoked = admin_revoke_user_sessions(USER_ID, target_user["id"])
+                    st.success(f"Revoked {revoked} active session(s) for user #{target_user['id']}.")
+                    st.rerun()
+                except (PermissionError, ValueError) as err:
+                    st.error(str(err))
+    else:
+        st.info("No registered users found.")
+
+
+elif page == "Security Audit Dashboard":
+
+    try:
+        require_permission(USER_ID, "security_audit")
+    except PermissionError as auth_error:
+        st.error(f"Access denied: {auth_error}")
+        st.stop()
+
+    st.title("Security Audit Dashboard")
+    st.caption(
+        "Immutable, hash-chained security event log restricted to administrators."
+    )
+
+    try:
+        integrity = check_security_audit_integrity(USER_ID)
+    except PermissionError as auth_error:
+        st.error(f"Access denied: {auth_error}")
+        st.stop()
+
+    if integrity["valid"]:
+        st.success(
+            f"Audit Log Integrity: VERIFIED ({integrity['total_events']} events)"
+        )
+    else:
+        st.error(
+            f"Audit Log Integrity: TAMPERING DETECTED "
+            f"({len(integrity['tampered_event_ids'])} invalid entries)"
+        )
+
+    st.divider()
+
+    f1, f2, f3 = st.columns(3)
+    with f1:
+        event_filter = st.selectbox(
+            "Event Type",
+            [
+                "ALL",
+                "LOGIN_SUCCESS",
+                "LOGIN_FAILED",
+                "LOGOUT",
+                "UNAUTHORIZED_ACCESS",
+                "PERMISSION_DENIED",
+                "ROLE_CHANGED",
+                "ROLE_CHANGE_BLOCKED",
+                "ACCOUNT_ACTIVATED",
+                "ACCOUNT_DEACTIVATED",
+                "ACCOUNT_STATUS_BLOCKED",
+                "SESSION_EXPIRED",
+                "SESSION_REVOKED",
+                "PASSWORD_RESET",
+                "ADMIN_LIST_USERS",
+            ],
+            key="audit_event_filter",
+        )
+    with f2:
+        result_filter = st.selectbox(
+            "Action Result",
+            ["ALL", "SUCCESS", "DENIED", "FAILED", "INFO"],
+            key="audit_result_filter",
+        )
+    with f3:
+        limit_value = st.number_input(
+            "Max Events",
+            min_value=10,
+            max_value=1000,
+            value=200,
+            step=10,
+            key="audit_limit_filter",
+        )
+
+    try:
+        audit_events = get_security_audit_logs(
+            USER_ID,
+            limit=int(limit_value),
+            event_type=None if event_filter == "ALL" else event_filter,
+            action_result=None if result_filter == "ALL" else result_filter,
+        )
+    except PermissionError as auth_error:
+        st.error(f"Access denied: {auth_error}")
+        st.stop()
+
+    if audit_events:
+        audit_rows = [
+            {
+                "Timestamp (UTC)": e["timestamp_utc"],
+                "Event ID": e["event_id"],
+                "Event Type": e["event_type"],
+                "Result": e["action_result"],
+                "Actor ID": e["actor_user_id"] or "N/A",
+                "Target ID": e["target_user_id"] or "N/A",
+                "Metadata": json.dumps(e["metadata"], ensure_ascii=False),
+            }
+            for e in audit_events
+        ]
+        st.dataframe(
+            pd.DataFrame(audit_rows),
+            width="stretch",
+            hide_index=True,
+        )
+    else:
+        st.info("No audit events match the selected filters.")
+
 
 elif page == "About Project":
 

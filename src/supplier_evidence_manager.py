@@ -51,8 +51,28 @@ def _relative_to_base(path: Path) -> str:
     return str(path.resolve().relative_to(user_workspace.BASE_DIR.resolve()))
 
 
-def save_supplier_profile_record(profile: dict[str, Any], user_id: Any) -> Path:
+def _enforce_ownership(user_id: Any, actor_user_id: Any, resource: str) -> None:
+    """Enforce backend ownership when an explicit actor_user_id is supplied."""
+    if actor_user_id is None:
+        return
+    from src.authentication import require_resource_ownership
+
+    require_resource_ownership(
+        actor_user_id,
+        user_id,
+        allow_admin=False,
+        resource=resource,
+    )
+
+
+def save_supplier_profile_record(
+    profile: dict[str, Any],
+    user_id: Any,
+    *,
+    actor_user_id: Any = None,
+) -> Path:
     """Atomically save supplier profile and evidence records inside user workspace."""
+    _enforce_ownership(user_id, actor_user_id, "supplier_profile")
     if not isinstance(profile, dict):
         raise ValueError("Supplier profile must be a dictionary.")
 
@@ -75,8 +95,11 @@ def save_supplier_profile_record(profile: dict[str, Any], user_id: Any) -> Path:
 def load_supplier_profile_record(
     supplier_name: Any,
     user_id: Any,
+    *,
+    actor_user_id: Any = None,
 ) -> dict[str, Any] | None:
     """Load a supplier profile strictly from the owner's workspace."""
+    _enforce_ownership(user_id, actor_user_id, "supplier_profile")
     profile_records_dir, profile_path = _resolve_profile_path(
         supplier_name, user_id
     )
@@ -116,9 +139,11 @@ def save_uploaded_evidence(
     supplier_name: Any,
     user_id: Any,
     *,
+    actor_user_id: Any = None,
     max_file_bytes: int = MAX_EVIDENCE_FILE_BYTES,
 ) -> list[dict[str, Any]]:
     """Save validated evidence with duplicate detection and SHA-256 tracking."""
+    _enforce_ownership(user_id, actor_user_id, "supplier_evidence")
     evidence_dir, _ = get_storage_directories(user_id)
     folder_name = safe_folder_name(supplier_name)
 
@@ -217,8 +242,14 @@ def save_uploaded_evidence(
         return saved_files
 
 
-def resolve_user_evidence_file(document: dict[str, Any], user_id: Any) -> Path | None:
+def resolve_user_evidence_file(
+    document: dict[str, Any],
+    user_id: Any,
+    *,
+    actor_user_id: Any = None,
+) -> Path | None:
     """Resolve and validate an evidence document path within the owner's workspace."""
+    _enforce_ownership(user_id, actor_user_id, "supplier_evidence")
     if not isinstance(document, dict):
         return None
     raw_path = document.get("path", "")
@@ -237,8 +268,14 @@ def resolve_user_evidence_file(document: dict[str, Any], user_id: Any) -> Path |
         return None
 
 
-def verify_evidence_integrity(document: dict[str, Any], user_id: Any) -> str:
+def verify_evidence_integrity(
+    document: dict[str, Any],
+    user_id: Any,
+    *,
+    actor_user_id: Any = None,
+) -> str:
     """Verify evidence integrity and restrict access to the owner's workspace."""
+    _enforce_ownership(user_id, actor_user_id, "supplier_evidence")
     evidence_path = resolve_user_evidence_file(document, user_id)
     if evidence_path is None:
         return "FILE_NOT_FOUND"
