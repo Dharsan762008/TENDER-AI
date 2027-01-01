@@ -75,6 +75,15 @@ from src.phase3_ai_intelligence import (
     load_user_phase3_intelligence,
 )
 
+from src.phase4_document_intelligence import (
+    check_tesseract_availability,
+    export_clauses_csv_bytes,
+    export_comparison_csv_bytes,
+    export_tables_csv_bytes,
+    load_user_phase4_intelligence,
+    run_user_phase4_pipeline,
+)
+
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.pagesizes import A4
@@ -975,6 +984,107 @@ if page == "Dashboard":
 
     show_uploaded_analysis()
 
+    # --------------------------------------------------------
+    # PHASE-4 DOCUMENT INTELLIGENCE SUMMARY & EXPORTS
+    # --------------------------------------------------------
+
+    phase4_bundle = load_user_phase4_intelligence(USER_ID, actor_user_id=USER_ID)
+    if phase4_bundle:
+        st.divider()
+        st.subheader("Phase-4 Document Intelligence & Quality Validation")
+
+        oq = phase4_bundle.get("original_quality", {})
+        rq = phase4_bundle.get("revised_quality", {})
+        comp = phase4_bundle.get("multilevel_comparison", {})
+        orig_doc = phase4_bundle.get("original_document", {})
+        rev_doc = phase4_bundle.get("revised_document", {})
+
+        q1, q2, q3, q4 = st.columns(4)
+        q1.metric("Original Quality Score", f"{oq.get('quality_score', 0)} / 100")
+        q2.metric("Revised Quality Score", f"{rq.get('quality_score', 0)} / 100")
+        q3.metric("Extracted Clauses (Orig / Rev)", f"{oq.get('extracted_clauses', 0)} / {rq.get('extracted_clauses', 0)}")
+        q4.metric("Extracted Tables (Orig / Rev)", f"{oq.get('extracted_tables', 0)} / {rq.get('extracted_tables', 0)}")
+
+        o1, o2, o3, o4 = st.columns(4)
+        o1.metric("Original Pages", oq.get("total_pages", 0))
+        o2.metric("Revised Pages", rq.get("total_pages", 0))
+        o3.metric("OCR Pages (Orig / Rev)", f"{oq.get('ocr_processed_pages', 0)} / {rq.get('ocr_processed_pages', 0)}")
+        o4.metric("Manual Review Needed", "Yes" if (oq.get("manual_review_required") or rq.get("manual_review_required")) else "No")
+
+        all_warnings = list(oq.get("warnings", [])) + list(rq.get("warnings", []))
+        if all_warnings:
+            with st.expander(f"Document Quality & OCR Warnings ({len(all_warnings)})"):
+                for w in all_warnings:
+                    st.warning(w)
+
+        st.markdown("**Multi-Level Comparison Summary**")
+        clause_status = comp.get("clause_level", {}).get("status_summary", {})
+        if clause_status:
+            st.bar_chart(pd.Series(clause_status))
+
+        comparisons = comp.get("clause_level", {}).get("comparisons", [])
+        if comparisons:
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "Status": c.get("change_status"),
+                            "Similarity": c.get("similarity_score"),
+                            "Type": c.get("clause_type"),
+                            "Orig Page": c.get("original_page"),
+                            "Rev Page": c.get("revised_page"),
+                            "Original Text": (c.get("original_text") or "")[:180],
+                            "Revised Text": (c.get("revised_text") or "")[:180],
+                        }
+                        for c in comparisons
+                    ]
+                ),
+                width="stretch",
+                hide_index=True,
+            )
+
+        table_diffs = comp.get("table_level", {}).get("diffs", [])
+        if table_diffs:
+            with st.expander(f"Table-Level Comparison ({len(table_diffs)} diffs)"):
+                st.json(table_diffs)
+
+        st.markdown("**Structured Exports**")
+        combined_clauses = list(orig_doc.get("clauses", [])) + list(rev_doc.get("clauses", []))
+        combined_tables = list(orig_doc.get("tables", [])) + list(rev_doc.get("tables", []))
+        e1, e2, e3, e4 = st.columns(4)
+        with e1:
+            st.download_button(
+                "Export Clauses CSV",
+                data=export_clauses_csv_bytes(combined_clauses),
+                file_name="phase4_extracted_clauses.csv",
+                mime="text/csv",
+                key="p4_export_clauses",
+            )
+        with e2:
+            st.download_button(
+                "Export Tables CSV",
+                data=export_tables_csv_bytes(combined_tables),
+                file_name="phase4_extracted_tables.csv",
+                mime="text/csv",
+                key="p4_export_tables",
+            )
+        with e3:
+            st.download_button(
+                "Export Comparison CSV",
+                data=export_comparison_csv_bytes(comp),
+                file_name="phase4_comparison.csv",
+                mime="text/csv",
+                key="p4_export_comparison",
+            )
+        with e4:
+            st.download_button(
+                "Export Quality JSON",
+                data=json.dumps({"original_quality": oq, "revised_quality": rq}, indent=2),
+                file_name="phase4_quality_report.json",
+                mime="application/json",
+                key="p4_export_quality",
+            )
+
 
 # ============================================================
 # PAGE 2 — UPLOAD & COMPARE
@@ -1146,6 +1256,29 @@ elif page == "Upload & Compare":
 
                 st.rerun()
 
+        if st.button(
+            "Run Phase-4 Document Intelligence (PDF / OCR / Tables / Quality)",
+            width="stretch",
+            key="run_phase4_btn",
+        ):
+            tess_status = check_tesseract_availability()
+            if not tess_status["available"]:
+                st.warning(
+                    "Tesseract OCR binary is unavailable in this environment. "
+                    "Text-based PDFs, tables, and clauses will be extracted normally; "
+                    "scanned pages will be flagged for manual review."
+                )
+            try:
+                with st.spinner("Running Phase-4 document intelligence..."):
+                    run_user_phase4_pipeline(
+                        USER_ID,
+                        actor_user_id=USER_ID,
+                        enable_ocr=True,
+                    )
+                st.success("Phase-4 Document Intelligence completed! View results in Tender Analysis.")
+            except (PermissionError, FileNotFoundError, ValueError) as p4_err:
+                st.error(f"Phase-4 processing failed: {p4_err}")
+
     else:
 
         st.warning(
@@ -1246,6 +1379,107 @@ elif page == "Tender Analysis":
     st.divider()
 
     show_uploaded_analysis()
+
+    # --------------------------------------------------------
+    # PHASE-4 DOCUMENT INTELLIGENCE SUMMARY & EXPORTS
+    # --------------------------------------------------------
+
+    phase4_bundle = load_user_phase4_intelligence(USER_ID, actor_user_id=USER_ID)
+    if phase4_bundle:
+        st.divider()
+        st.subheader("Phase-4 Document Intelligence & Quality Validation")
+
+        oq = phase4_bundle.get("original_quality", {})
+        rq = phase4_bundle.get("revised_quality", {})
+        comp = phase4_bundle.get("multilevel_comparison", {})
+        orig_doc = phase4_bundle.get("original_document", {})
+        rev_doc = phase4_bundle.get("revised_document", {})
+
+        q1, q2, q3, q4 = st.columns(4)
+        q1.metric("Original Quality Score", f"{oq.get('quality_score', 0)} / 100")
+        q2.metric("Revised Quality Score", f"{rq.get('quality_score', 0)} / 100")
+        q3.metric("Extracted Clauses (Orig / Rev)", f"{oq.get('extracted_clauses', 0)} / {rq.get('extracted_clauses', 0)}")
+        q4.metric("Extracted Tables (Orig / Rev)", f"{oq.get('extracted_tables', 0)} / {rq.get('extracted_tables', 0)}")
+
+        o1, o2, o3, o4 = st.columns(4)
+        o1.metric("Original Pages", oq.get("total_pages", 0))
+        o2.metric("Revised Pages", rq.get("total_pages", 0))
+        o3.metric("OCR Pages (Orig / Rev)", f"{oq.get('ocr_processed_pages', 0)} / {rq.get('ocr_processed_pages', 0)}")
+        o4.metric("Manual Review Needed", "Yes" if (oq.get("manual_review_required") or rq.get("manual_review_required")) else "No")
+
+        all_warnings = list(oq.get("warnings", [])) + list(rq.get("warnings", []))
+        if all_warnings:
+            with st.expander(f"Document Quality & OCR Warnings ({len(all_warnings)})"):
+                for w in all_warnings:
+                    st.warning(w)
+
+        st.markdown("**Multi-Level Comparison Summary**")
+        clause_status = comp.get("clause_level", {}).get("status_summary", {})
+        if clause_status:
+            st.bar_chart(pd.Series(clause_status))
+
+        comparisons = comp.get("clause_level", {}).get("comparisons", [])
+        if comparisons:
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "Status": c.get("change_status"),
+                            "Similarity": c.get("similarity_score"),
+                            "Type": c.get("clause_type"),
+                            "Orig Page": c.get("original_page"),
+                            "Rev Page": c.get("revised_page"),
+                            "Original Text": (c.get("original_text") or "")[:180],
+                            "Revised Text": (c.get("revised_text") or "")[:180],
+                        }
+                        for c in comparisons
+                    ]
+                ),
+                width="stretch",
+                hide_index=True,
+            )
+
+        table_diffs = comp.get("table_level", {}).get("diffs", [])
+        if table_diffs:
+            with st.expander(f"Table-Level Comparison ({len(table_diffs)} diffs)"):
+                st.json(table_diffs)
+
+        st.markdown("**Structured Exports**")
+        combined_clauses = list(orig_doc.get("clauses", [])) + list(rev_doc.get("clauses", []))
+        combined_tables = list(orig_doc.get("tables", [])) + list(rev_doc.get("tables", []))
+        e1, e2, e3, e4 = st.columns(4)
+        with e1:
+            st.download_button(
+                "Export Clauses CSV",
+                data=export_clauses_csv_bytes(combined_clauses),
+                file_name="phase4_extracted_clauses.csv",
+                mime="text/csv",
+                key="p4_export_clauses",
+            )
+        with e2:
+            st.download_button(
+                "Export Tables CSV",
+                data=export_tables_csv_bytes(combined_tables),
+                file_name="phase4_extracted_tables.csv",
+                mime="text/csv",
+                key="p4_export_tables",
+            )
+        with e3:
+            st.download_button(
+                "Export Comparison CSV",
+                data=export_comparison_csv_bytes(comp),
+                file_name="phase4_comparison.csv",
+                mime="text/csv",
+                key="p4_export_comparison",
+            )
+        with e4:
+            st.download_button(
+                "Export Quality JSON",
+                data=json.dumps({"original_quality": oq, "revised_quality": rq}, indent=2),
+                file_name="phase4_quality_report.json",
+                mime="application/json",
+                key="p4_export_quality",
+            )
 
 
 # ============================================================
