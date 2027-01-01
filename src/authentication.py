@@ -777,6 +777,73 @@ def authenticate_user(email, password):
         "role": user["role"]
     }
 
+def get_authenticated_user(user_id):
+
+    if user_id is None:
+        return None
+
+    with sqlite3.connect(DATABASE_PATH) as connection:
+
+        connection.row_factory = sqlite3.Row
+
+        user = connection.execute("""
+            SELECT id, full_name, email, role, email_verified
+            FROM users
+            WHERE id = ?
+        """, (user_id,)).fetchone()
+
+    if user is None or not user["email_verified"]:
+        return None
+
+    email = user["email"].strip().lower()
+
+    role = (
+        "admin"
+        if email == ADMIN_EMAIL.lower()
+        else "user"
+    )
+
+    return {
+        "id": user["id"],
+        "full_name": user["full_name"],
+        "email": user["email"],
+        "role": role
+    }
+
+def require_admin(user_id):
+    """Enforce administrator permissions using database identity."""
+
+    if user_id is None:
+        raise PermissionError("Authentication required.")
+
+    user = get_authenticated_user(user_id)
+
+    if user is None:
+        raise PermissionError("User account not found.")
+
+    if (
+        user.get("role") != "admin"
+        or user.get("email", "").strip().lower() != ADMIN_EMAIL.lower()
+    ):
+        raise PermissionError(
+            "Administrator privileges required."
+        )
+
+    with sqlite3.connect(DATABASE_PATH) as connection:
+
+        database_role = connection.execute("""
+            SELECT role
+            FROM users
+            WHERE id = ?
+              AND email_verified = 1
+        """, (user_id,)).fetchone()
+
+    if database_role is None or database_role[0] != "admin":
+        raise PermissionError(
+            "Administrator privileges required."
+        )
+
+    return user
 
 # ============================================================
 # RESEND EMAIL VERIFICATION
@@ -898,26 +965,55 @@ def check_session_timeout():
 
     now = datetime.now(timezone.utc)
 
+    current_user = st.session_state.get("current_user")
+
     last_activity = st.session_state.get("last_activity")
 
-    if last_activity:
+    def invalidate_session(expired=False):
 
-        inactive_duration = (
-            now - last_activity
-        ).total_seconds()
+        for key in (
+            "authenticated",
+            "current_user",
+            "last_activity"
+        ):
+            st.session_state.pop(key, None)
 
-        if inactive_duration >= SESSION_TIMEOUT_MINUTES * 60:
-
-            for key in (
-                "authenticated",
-                "current_user",
-                "last_activity"
-            ):
-                st.session_state.pop(key, None)
-
+        if expired:
             st.session_state["session_expired"] = True
-            return
 
+    if not isinstance(current_user, dict):
+        invalidate_session()
+        return
+
+    if not isinstance(last_activity, datetime):
+        invalidate_session()
+        return
+
+    if last_activity.tzinfo is None:
+        invalidate_session()
+        return
+
+    inactive_duration = (
+        now - last_activity
+    ).total_seconds()
+
+    if inactive_duration < 0:
+        invalidate_session()
+        return
+
+    if inactive_duration >= SESSION_TIMEOUT_MINUTES * 60:
+        invalidate_session(expired=True)
+        return
+
+    verified_user = get_authenticated_user(
+        current_user.get("id")
+    )
+
+    if verified_user is None:
+        invalidate_session()
+        return
+
+    st.session_state["current_user"] = verified_user
     st.session_state["last_activity"] = now
 
 
@@ -928,12 +1024,7 @@ def check_session_timeout():
 
 def logout_user():
 
-    for key in (
-        "authenticated",
-        "current_user",
-        "last_activity"
-    ):
-        st.session_state.pop(key, None)
+    st.session_state.clear()
 
     st.rerun()
 
@@ -1718,6 +1809,7 @@ def render_auth_page():
                         )
 
                         if user:
+                            st.session_state.clear()
 
                             st.session_state["authenticated"] = True
 

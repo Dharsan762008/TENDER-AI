@@ -12,10 +12,20 @@ import pandas as pd
 import streamlit as st
 from src.authentication import (
     render_auth_page,
-    logout_user
+    logout_user,
+    require_admin
 )
 
-from src.user_workspace import initialize_user_workspace
+from src.user_workspace import (
+    MAX_TENDER_PDF_BYTES,
+    atomic_write_bytes,
+    atomic_write_json,
+    initialize_user_workspace,
+    resolve_path_within,
+    sanitize_filename,
+    validate_user_id,
+    workspace_lock,
+)
 
 from src.user_action_planner import (
     get_user_action_plan,
@@ -37,6 +47,7 @@ from src.supplier_evidence_manager import (
     save_supplier_profile_record,
     load_supplier_profile_record,
     verify_evidence_integrity,
+    resolve_user_evidence_file,
     check_evidence_expiry,
     check_evidence_renewal,
     record_evidence_renewal
@@ -134,9 +145,11 @@ else:
     executive = {}
 
 uploaded_report = load_json(USER_UPLOADED_REPORT_FILE)
+using_legacy_uploaded_report = False
 
 if is_admin and not uploaded_report:
     uploaded_report = load_json(UPLOADED_REPORT_FILE)
+    using_legacy_uploaded_report = bool(uploaded_report)
 if not isinstance(reports, list):
     reports = []
 
@@ -473,46 +486,101 @@ def is_valid_pdf(uploaded_file):
     if uploaded_file is None:
         return False
 
-    return b"%PDF-" in uploaded_file.getvalue()[:1024]
-
-
-def run_project_script(script_name, user_id=None):
-
-    script_path = BASE_DIR / "src" / script_name
-
-    if not script_path.exists():
-        st.error(f"Script not found: {script_path}")
+    try:
+        sanitize_filename(
+            getattr(uploaded_file, "name", ""),
+            allowed_extensions={".pdf"}
+        )
+    except ValueError:
         return False
 
-    result = subprocess.run(
-        [
-            sys.executable,
-            str(script_path),
-            "--user-id",
-            str(user_id)
-        ] if user_id else [
-            sys.executable,
-            str(script_path)
-        ],
-        cwd=str(BASE_DIR),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace"
-    )
+    data = uploaded_file.getvalue()
 
-    if result.stdout:
-        st.code(result.stdout)
-
-    if result.returncode != 0:
-        st.error(f"{script_name} failed.")
-
-        if result.stderr:
-            st.code(result.stderr)
-
+    if not data or len(data) > MAX_TENDER_PDF_BYTES:
         return False
 
-    return True
+    if b"%PDF-" not in data[:1024]:
+        return False
+
+    try:
+        import pymupdf
+
+        with pymupdf.open(stream=data, filetype="pdf") as document:
+            return len(document) >= 1
+    except Exception:
+        return False
+
+
+def run_project_script(script_name, user_id):
+
+    allowed_scripts = {
+        "process_uploaded_pair.py",
+        "segment_uploaded_pair.py",
+        "analyze_uploaded_pair.py"
+    }
+
+    if script_name not in allowed_scripts:
+        st.error("Unauthorized project script.")
+        return False
+
+    if not user_id:
+        st.error("Authenticated user ID is required.")
+        return False
+
+    try:
+        validated_user_id = validate_user_id(user_id)
+
+        script_path = (
+            BASE_DIR / "src" / script_name
+        ).resolve()
+
+        allowed_dir = (
+            BASE_DIR / "src"
+        ).resolve()
+
+        if not script_path.is_relative_to(allowed_dir):
+            st.error("Invalid script path.")
+            return False
+
+        if not script_path.is_file():
+            st.error(f"Script not found: {script_name}")
+            return False
+
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(script_path),
+                "--user-id",
+                validated_user_id
+            ],
+            cwd=str(BASE_DIR),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=300
+        )
+
+        if result.stdout:
+            st.code(result.stdout)
+
+        if result.returncode != 0:
+            st.error(f"{script_name} failed.")
+
+            if result.stderr:
+                st.code(result.stderr)
+
+            return False
+
+        return True
+
+    except subprocess.TimeoutExpired:
+        st.error(f"{script_name} timed out.")
+        return False
+
+    except (OSError, ValueError) as error:
+        st.error(f"Project script execution failed: {error}")
+        return False
 
 
 def get_uploaded_date_comparison():
@@ -916,9 +984,24 @@ elif page == "Upload & Compare":
 
     st.divider()
 
+    max_pdf_mb = MAX_TENDER_PDF_BYTES // (1024 * 1024)
+    pair_exists = (
+        USER_ORIGINAL_UPLOAD.exists()
+        or USER_REVISED_UPLOAD.exists()
+    )
+
     if original_file is None or revised_file is None:
 
         st.warning("Please upload both PDF documents.")
+
+    elif (
+        original_file.size > MAX_TENDER_PDF_BYTES
+        or revised_file.size > MAX_TENDER_PDF_BYTES
+    ):
+
+        st.error(
+            f"Each tender PDF must be {max_pdf_mb} MB or smaller."
+        )
 
     elif not is_valid_pdf(original_file) or not is_valid_pdf(revised_file):
 
@@ -926,23 +1009,59 @@ elif page == "Upload & Compare":
 
     else:
 
-        st.success("Both PDF documents passed basic validation.")
+        st.success("Both PDF documents passed validation.")
+
+        confirm_replace = True
+        if pair_exists:
+            confirm_replace = st.checkbox(
+                "Replace my existing saved tender pair and clear previous "
+                "generated analysis outputs",
+                key="confirm_replace_tender_pair"
+            )
 
         if st.button(
             "Validate and Save Tender Pair",
             type="primary",
-            width="stretch"
+            width="stretch",
+            disabled=not confirm_replace
         ):
 
-            USER_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+            with workspace_lock(USER_ID, "processing"):
+                USER_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
-            USER_ORIGINAL_UPLOAD.write_bytes(original_file.getvalue())
-            USER_REVISED_UPLOAD.write_bytes(revised_file.getvalue())
+                atomic_write_bytes(
+                    USER_ORIGINAL_UPLOAD,
+                    original_file.getvalue(),
+                    allowed_dir=USER_UPLOAD_DIR
+                )
+                atomic_write_bytes(
+                    USER_REVISED_UPLOAD,
+                    revised_file.getvalue(),
+                    allowed_dir=USER_UPLOAD_DIR
+                )
 
-            st.success("Tender pair saved successfully!")
+                if pair_exists:
+                    for stale_dir in (
+                        USER_PROCESSED_DIR,
+                        USER_CLAUSE_DIR,
+                        USER_ANALYSIS_DIR
+                    ):
+                        if stale_dir.exists() and stale_dir.is_dir():
+                            for stale_file in stale_dir.iterdir():
+                                if stale_file.is_file():
+                                    stale_file.unlink(missing_ok=True)
 
-            st.write("Original:", str(USER_ORIGINAL_UPLOAD))
-            st.write("Revised:", str(USER_REVISED_UPLOAD))
+                    stale_plan = (
+                        USER_WORKSPACE["action_plan_dir"]
+                        / "user_action_plan.json"
+                    )
+                    if stale_plan.exists() and stale_plan.is_file():
+                        stale_plan.unlink(missing_ok=True)
+
+            st.success("Tender pair saved securely to your workspace!")
+
+            st.write("Original file:", "original_tender.pdf")
+            st.write("Revised file:", "revised_corrigendum.pdf")
 
     st.divider()
 
@@ -1181,7 +1300,7 @@ elif page == "Supplier Impact":
     st.caption(
         "Evaluate supplier capabilities against tender requirements."
     )
-    
+
     if not is_admin:
         st.info(
             "Supplier Digital Twin demo data is restricted. "
@@ -1189,6 +1308,8 @@ elif page == "Supplier Impact":
             "with your own tender workspace."
         )
         st.stop()
+
+    require_admin(USER_ID)
 
     tender_options = [
         f"TENDER_{number:03d}"
@@ -1224,6 +1345,27 @@ elif page == "Supplier Impact":
         st.info("Uploaded supplier profile selected. Verification is required.")
     else:
         st.info("Currently using the sample supplier profile. Results are indicative.")
+
+        # ============================================================
+    # USER-SPECIFIC DIGITAL TWIN SESSION CACHE
+    # ============================================================
+
+    cache_owner = st.session_state.get(
+        "digital_twin_cache_owner"
+    )
+
+    if cache_owner != USER_ID:
+
+        for key in [
+            "digital_twin_evaluation",
+            "digital_twin_tender_impact",
+            "digital_twin_supplier_profile",
+            "digital_twin_improvements",
+            "digital_twin_selected_tender"
+        ]:
+            st.session_state.pop(key, None)
+
+        st.session_state["digital_twin_cache_owner"] = USER_ID
 
     if st.button("Evaluate Supplier Readiness"):
         try:
@@ -1554,7 +1696,10 @@ elif page == "Supplier Impact":
 
 
         integrity_results = [
-            verify_evidence_integrity(document)
+            verify_evidence_integrity(
+                document,
+                user_id=USER_ID
+            )
             for document in all_evidence_documents
         ]
 
@@ -1716,7 +1861,8 @@ elif page == "Supplier Impact":
                         supplier_profile = record_evidence_renewal(
                             supplier_profile,
                             previous_filename,
-                            replacement_document
+                            replacement_document,
+                            user_id=USER_ID
                         )
 
                         save_supplier_profile_record(
@@ -1769,7 +1915,8 @@ elif page == "Supplier Impact":
                     }
 
                     replacement_integrity = verify_evidence_integrity(
-                        replacement_integrity_document
+                        replacement_integrity_document,
+                        user_id=USER_ID
                     )
 
                     if replacement_integrity == "INTEGRITY_OK":
@@ -1887,7 +2034,10 @@ elif page == "Supplier Impact":
 
             for document, decision in all_documents:
 
-                integrity_status = verify_evidence_integrity(document)
+                integrity_status = verify_evidence_integrity(
+                    document,
+                    user_id=USER_ID
+                )
 
                 expiry_status = check_evidence_expiry(document)
                 expiry_date_display = document.get(
@@ -2007,9 +2157,16 @@ elif page == "Supplier Impact":
 
                     st.write(f"Review: {filename}")
 
-                    evidence_path = BASE_DIR / document.get("path", "")
+                    integrity_status = verify_evidence_integrity(
+                        document,
+                        user_id=USER_ID
+                    )
 
-                    integrity_status = verify_evidence_integrity(document)
+                    evidence_path = (
+                        resolve_user_evidence_file(document, USER_ID)
+                        if integrity_status == "INTEGRITY_OK"
+                        else None
+                    )
 
                     expiry_status = check_evidence_expiry(document)
 
@@ -2040,7 +2197,7 @@ elif page == "Supplier Impact":
                     else:
                         st.warning("Evidence Integrity: SHA-256 hash unavailable.")
 
-                    if evidence_path.exists():
+                    if evidence_path is not None and evidence_path.exists():
                         with open(evidence_path, "rb") as evidence_file:
                             st.download_button(
                                 label="Download Evidence",
@@ -2102,7 +2259,8 @@ elif page == "Supplier Impact":
                             supplier_profile,
                             filename,
                             "VERIFIED",
-                            reviewer_notes
+                            reviewer_notes,
+                            user_id=USER_ID
                         )
 
                         evaluation["evidence_summary"] = (
@@ -2132,7 +2290,8 @@ elif page == "Supplier Impact":
                             supplier_profile,
                             filename,
                             "REJECTED",
-                            reviewer_notes
+                            reviewer_notes,
+                            user_id=USER_ID
                         )
 
                         evaluation["evidence_summary"] = (
@@ -2351,7 +2510,13 @@ elif page == "AI Intelligence Reports":
             mime="application/json"
         )
 
-        # EXISTING CSV DOWNLOADS
+        # EXISTING CSV DOWNLOADS (strictly scoped to user workspace)
+
+        csv_download_dir = (
+            UPLOAD_ANALYSIS_DIR
+            if (is_admin and using_legacy_uploaded_report)
+            else USER_ANALYSIS_DIR
+        )
 
         for filename, label in [
             ("semantic_matches.csv", "Semantic Matches CSV"),
@@ -2360,9 +2525,16 @@ elif page == "AI Intelligence Reports":
             ("supplier_impact.csv", "Supplier Impact CSV")
         ]:
 
-            file_path = UPLOAD_ANALYSIS_DIR / filename
+            try:
+                file_path = resolve_path_within(
+                    csv_download_dir,
+                    filename,
+                    must_exist=False
+                )
+            except ValueError:
+                continue
 
-            if file_path.exists():
+            if file_path.exists() and file_path.is_file():
 
                 st.download_button(
                     f"Download {label}",
@@ -2718,13 +2890,14 @@ elif page == "Smart Action Planner":
         "Supplier-specific tender actions, priority management "
         "and task tracking."
     )
-    
+
     if not is_admin:
         st.info(
             "The existing demonstration action records are "
             "restricted to the administrator."
         )
         st.stop()
+    require_admin(USER_ID)
 
     ACTION_PLAN_FILE = (
         BASE_DIR / "data" / "processed" /
@@ -3019,34 +3192,22 @@ elif page == "Smart Action Planner":
 
                     tracking[action_id] = updated_tracking
 
-                    with open(
+                    atomic_write_json(
                         ACTION_TRACKING_FILE,
-                        "w",
-                        encoding="utf-8"
-                    ) as file:
-                        json.dump(
-                            tracking,
-                            file,
-                            indent=4,
-                            ensure_ascii=False
-                        )
+                        tracking,
+                        allowed_dir=ACTION_TRACKING_FILE.parent
+                    )
 
                     for action in actions:
                         if action.get("action_id") == action_id:
                             action.update(updated_tracking)
                             break
 
-                    with open(
+                    atomic_write_json(
                         ACTION_PLAN_FILE,
-                        "w",
-                        encoding="utf-8"
-                    ) as file:
-                        json.dump(
-                            action_plan,
-                            file,
-                            indent=4,
-                            ensure_ascii=False
-                        )
+                        action_plan,
+                        allowed_dir=ACTION_PLAN_FILE.parent
+                    )
 
                     st.success("Task updates saved successfully.")
                     st.rerun()
