@@ -70,6 +70,11 @@ from src.supplier_improvement_recommender import (
     generate_supplier_improvements
 )
 
+from src.phase3_ai_intelligence import (
+    load_admin_demo_phase3_intelligence,
+    load_user_phase3_intelligence,
+)
+
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.pagesizes import A4
@@ -2456,6 +2461,227 @@ elif page == "Supplier Impact":
 
         st.caption(improvement_report["notice"])
 
+
+
+# ============================================================
+# PAGE 5 — AI INTELLIGENCE DASHBOARD (PHASE 3)
+# ============================================================
+
+elif page == "AI Intelligence Dashboard":
+
+    try:
+        require_permission(USER_ID, "ai_intelligence_reports")
+    except PermissionError as auth_error:
+        st.error(f"Access denied: {auth_error}")
+        st.stop()
+
+    st.title("AI Intelligence Dashboard")
+    st.caption(
+        "ASHMORA Phase-3 — Risk Scoring, Predictive Baseline Indicators, "
+        "Explainable AI (XAI), and Evidence-Backed Recommendations."
+    )
+
+    try:
+        import plotly.graph_objects as go
+        has_plotly = True
+    except ImportError:
+        go = None
+        has_plotly = False
+
+    def _render_phase3_bundle(bundle, *, heading):
+        risk = bundle["risk_assessment"]
+        insights = bundle["predictive_insights"]
+        impact = bundle["supplier_impact"]
+        recommendations = bundle["recommendations"]
+        xai = bundle["xai"]
+        meta = bundle["prediction_metadata"]
+
+        st.subheader(heading)
+
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Overall Risk Score", f"{risk['overall_risk_score']} / 100")
+        c2.metric("Risk Category", risk["risk_category"])
+        c3.metric("Compliance Readiness", impact["compliance_readiness"].replace("_", " "))
+        c4.metric("Critical / Total Factors", f"{sum(1 for f in risk['risk_factors'] if f['severity'] == 'CRITICAL')} / {risk['total_risk_factors']}")
+
+        if has_plotly:
+            gauge_col, bar_col = st.columns(2)
+            with gauge_col:
+                fig_gauge = go.Figure(
+                    go.Indicator(
+                        mode="gauge+number",
+                        value=risk["overall_risk_score"],
+                        title={"text": "Tender Risk Score (0-100)", "font": {"color": "#EAF4FF"}},
+                        gauge={
+                            "axis": {"range": [0, 100], "tickcolor": "#A9C3D7"},
+                            "bar": {"color": "#55D8F0"},
+                            "bgcolor": "#0D1A2B",
+                            "steps": [
+                                {"range": [0, 25], "color": "#133A3A"},
+                                {"range": [25, 50], "color": "#263B59"},
+                                {"range": [50, 75], "color": "#5A3F1A"},
+                                {"range": [75, 100], "color": "#5A1F28"},
+                            ],
+                        },
+                    )
+                )
+                fig_gauge.update_layout(
+                    paper_bgcolor="#081321",
+                    font={"color": "#EAF4FF"},
+                    height=280,
+                    margin=dict(l=20, r=20, t=50, b=20),
+                )
+                st.plotly_chart(fig_gauge, width="stretch")
+
+            with bar_col:
+                breakdown = risk.get("category_breakdown", {})
+                if breakdown:
+                    fig_bar = go.Figure(
+                        go.Bar(
+                            x=list(breakdown.values()),
+                            y=list(breakdown.keys()),
+                            orientation="h",
+                            marker_color="#55D8F0",
+                        )
+                    )
+                    fig_bar.update_layout(
+                        title="XAI Score Contributions by Risk Domain",
+                        paper_bgcolor="#081321",
+                        plot_bgcolor="#0D1A2B",
+                        font={"color": "#EAF4FF"},
+                        height=280,
+                        margin=dict(l=20, r=20, t=50, b=20),
+                    )
+                    st.plotly_chart(fig_bar, width="stretch")
+                else:
+                    st.info("No risk domain contributions detected for this report.")
+        else:
+            st.progress(min(1.0, max(0.0, risk["overall_risk_score"] / 100.0)))
+            breakdown = risk.get("category_breakdown", {})
+            if breakdown:
+                st.markdown("**Risk Category Score Contributions**")
+                st.bar_chart(pd.Series(breakdown))
+
+        st.divider()
+        st.markdown("**Predictive Baseline Insights**")
+        p1, p2, p3, p4, p5 = st.columns(5)
+        p1.metric("Deadline Sensitivity", insights["deadline_sensitivity"]["level"])
+        p2.metric("Eligibility Impact", insights["supplier_eligibility_impact"]["level"])
+        p3.metric("Complexity", insights["requirement_complexity"]["level"])
+        p4.metric("Change Severity", insights["change_severity"]["level"])
+        p5.metric("Compliance Difficulty", insights["compliance_difficulty"]["level"])
+
+        sufficiency = insights["data_sufficiency"]
+        st.info(
+            f"Mode: **{insights['analysis_mode']}** | "
+            f"Model Version: **{meta['model_version']}** | "
+            f"ML Data Sufficiency: **{'Sufficient' if sufficiency['sufficient_for_ml'] else 'Insufficient'}** — "
+            f"{sufficiency['reason']}"
+        )
+
+        st.divider()
+        st.markdown("**Supplier Impact Summary**")
+        sc = impact["summary_counts"]
+        s1, s2, s3, s4, s5 = st.columns(5)
+        s1.metric("Eligibility Changes", sc["eligibility_changes"])
+        s2.metric("Financial Risks", sc["financial_qualification_risks"])
+        s3.metric("Technical Risks", sc["technical_compliance_risks"])
+        s4.metric("Documentation Gaps", sc["documentation_gaps"])
+        s5.metric("Disqualification Risks", sc["potential_disqualification_factors"])
+
+        st.divider()
+        st.markdown("**Critical & Detected Risk Factors (Explainable AI)**")
+        factors = xai["factor_explanations"]
+        if factors:
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "Factor ID": f["factor_id"],
+                            "Severity": f["severity"],
+                            "Points": f["score_contribution"],
+                            "What Detected": f["what_detected"],
+                            "Why Detected": f["why_detected"],
+                            "Source Clause": f["supporting_clause"],
+                            "Next Action": f["next_action"],
+                        }
+                        for f in factors
+                    ]
+                ),
+                width="stretch",
+                hide_index=True,
+            )
+        else:
+            st.success("No evidence-backed risk factors were detected in this report.")
+
+        st.divider()
+        st.markdown("**Evidence-Backed Recommendations**")
+        if recommendations:
+            for rec in recommendations:
+                with st.expander(f"[{rec['priority']}] {rec['title']} ({rec['related_tender']})"):
+                    st.write("**Reason:**", rec["reason"])
+                    st.write("**Suggested Action:**", rec["suggested_action"])
+                    st.write("**Related Clause:**", rec["related_clause"])
+                    st.caption("Preliminary decision support — verify official tender documents.")
+        else:
+            st.info("No corrective actions are currently triggered by the available evidence.")
+
+        st.warning(xai["prediction_vs_fact_notice"])
+
+    user_phase3 = load_user_phase3_intelligence(USER_ID, actor_user_id=USER_ID)
+    if user_phase3 is not None:
+        _render_phase3_bundle(
+            user_phase3,
+            heading="My Uploaded Tender Intelligence",
+        )
+    else:
+        st.info(
+            "Upload and analyze an original tender and corrigendum in 'Upload & Compare' "
+            "to generate your personalized Phase-3 AI Intelligence Dashboard."
+        )
+
+    if has_permission(USER_ID, "supplier_digital_twin"):
+        st.divider()
+        st.subheader("Administrator: Shared Demonstration Tenders Risk Overview")
+        demo_bundles = load_admin_demo_phase3_intelligence(USER_ID, base_dir=BASE_DIR)
+        if demo_bundles:
+            overview_rows = [
+                {
+                    "Tender ID": b["tender_id"],
+                    "Risk Score": b["risk_assessment"]["overall_risk_score"],
+                    "Risk Category": b["risk_assessment"]["risk_category"],
+                    "Risk Factors": b["risk_assessment"]["total_risk_factors"],
+                    "Deadline Sensitivity": b["predictive_insights"]["deadline_sensitivity"]["level"],
+                    "Compliance Readiness": b["supplier_impact"]["compliance_readiness"],
+                    "Analysis Mode": b["predictive_insights"]["analysis_mode"],
+                }
+                for b in demo_bundles
+            ]
+            st.dataframe(
+                pd.DataFrame(overview_rows),
+                width="stretch",
+                hide_index=True,
+            )
+            if has_plotly:
+                fig_dist = go.Figure(
+                    go.Bar(
+                        x=[r["Tender ID"] for r in overview_rows],
+                        y=[r["Risk Score"] for r in overview_rows],
+                        marker_color="#63E3C2",
+                    )
+                )
+                fig_dist.update_layout(
+                    title="Demonstration Tenders — Risk Score Distribution",
+                    paper_bgcolor="#081321",
+                    plot_bgcolor="#0D1A2B",
+                    font={"color": "#EAF4FF"},
+                    yaxis={"range": [0, 100]},
+                    height=260,
+                    margin=dict(l=20, r=20, t=50, b=20),
+                )
+                st.plotly_chart(fig_dist, width="stretch")
+        else:
+            st.info("No shared demonstration tender reports available.")
 
 
 # ============================================================
