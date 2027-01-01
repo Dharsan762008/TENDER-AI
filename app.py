@@ -84,6 +84,11 @@ from src.phase4_document_intelligence import (
     run_user_phase4_pipeline,
 )
 
+from src.phase5_predictive_intelligence import (
+    load_admin_demo_phase5_intelligence,
+    load_user_phase5_intelligence,
+)
+
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.pagesizes import A4
@@ -2862,32 +2867,65 @@ elif page == "AI Intelligence Dashboard":
 
         st.warning(xai["prediction_vs_fact_notice"])
 
-    user_phase3 = load_user_phase3_intelligence(USER_ID, actor_user_id=USER_ID)
-    if user_phase3 is not None:
+    user_phase5 = load_user_phase5_intelligence(USER_ID, actor_user_id=USER_ID)
+    if user_phase5 is not None:
         _render_phase3_bundle(
-            user_phase3,
+            user_phase5,
             heading="My Uploaded Tender Intelligence",
         )
+        st.divider()
+        st.markdown("**Phase-5 Predictive Risk & Eligibility Summary**")
+        elig = user_phase5["eligibility_prediction"]
+        fin = user_phase5["financial_intelligence"]
+        dl = user_phase5["deadline_intelligence"]
+        alerts = user_phase5["alerts"]
+
+        e1, e2, e3, e4 = st.columns(4)
+        e1.metric("Eligibility Prediction", elig["eligibility_status"].replace("_", " "))
+        e2.metric("Financial Risk Level", fin["financial_risk_level"])
+        e3.metric("Deadline Pressure", dl["compliance_pressure_indicator"])
+        e4.metric("Active Risk Alerts", len(alerts))
+
+        if alerts:
+            with st.expander(f"Intelligent Risk Alerts ({len(alerts)})"):
+                for a in alerts:
+                    st.warning(
+                        f"**[{a['severity']}] {a['risk_category']}** — "
+                        f"{a['supporting_evidence']} | Action: {a['recommended_action']}"
+                    )
+
+        st.caption(dl["official_deadline_notice"])
     else:
-        st.info(
-            "Upload and analyze an original tender and corrigendum in 'Upload & Compare' "
-            "to generate your personalized Phase-3 AI Intelligence Dashboard."
-        )
+        user_phase3 = load_user_phase3_intelligence(USER_ID, actor_user_id=USER_ID)
+        if user_phase3 is not None:
+            _render_phase3_bundle(
+                user_phase3,
+                heading="My Uploaded Tender Intelligence",
+            )
+        else:
+            st.info(
+                "Upload and analyze an original tender and corrigendum in 'Upload & Compare' "
+                "to generate your personalized AI Intelligence Dashboard."
+            )
 
     if has_permission(USER_ID, "supplier_digital_twin"):
         st.divider()
         st.subheader("Administrator: Shared Demonstration Tenders Risk Overview")
-        demo_bundles = load_admin_demo_phase3_intelligence(USER_ID, base_dir=BASE_DIR)
+        demo_p5 = load_admin_demo_phase5_intelligence(USER_ID, base_dir=BASE_DIR)
+        demo_bundles = demo_p5["tenders"]
+        hist = demo_p5["historical_analysis"]
+        ml_info = demo_p5["ml_readiness"]
+
         if demo_bundles:
             overview_rows = [
                 {
                     "Tender ID": b["tender_id"],
                     "Risk Score": b["risk_assessment"]["overall_risk_score"],
                     "Risk Category": b["risk_assessment"]["risk_category"],
-                    "Risk Factors": b["risk_assessment"]["total_risk_factors"],
-                    "Deadline Sensitivity": b["predictive_insights"]["deadline_sensitivity"]["level"],
-                    "Compliance Readiness": b["supplier_impact"]["compliance_readiness"],
-                    "Analysis Mode": b["predictive_insights"]["analysis_mode"],
+                    "Eligibility": b["eligibility_prediction"]["eligibility_status"],
+                    "Financial Risk": b["financial_intelligence"]["financial_risk_level"],
+                    "Deadline Pressure": b["deadline_intelligence"]["compliance_pressure_indicator"],
+                    "Alerts": len(b["alerts"]),
                 }
                 for b in demo_bundles
             ]
@@ -2895,6 +2933,11 @@ elif page == "AI Intelligence Dashboard":
                 pd.DataFrame(overview_rows),
                 width="stretch",
                 hide_index=True,
+            )
+            st.info(
+                f"Historical Analysis: **{hist['tenders_analyzed']}** tender(s) "
+                f"(`{hist['status']}`) | ML Training Enabled: **{ml_info['ml_training_enabled']}** — "
+                f"{ml_info.get('reason', 'Evaluated.')}"
             )
             if has_plotly:
                 fig_dist = go.Figure(
